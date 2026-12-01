@@ -4,6 +4,14 @@
 
 M5Knife is a standalone multi-tool firmware for the **M5Stack Cardputer Adv**. It uses a nine-icon, keyboard-driven launcher, with the **G0** key returning to the launcher (subject to safe USB mass-storage shutdown and unsaved-edit prompts).
 
+## Documentation
+
+- **[Complete v0.8.23 user manual](docs/MANUAL-v0.8.23.md):** installation, all tools and keyboard shortcuts, SD/USB safety, Wi-Fi, HTTP, connection logging/history, configuration and troubleshooting.
+- [Changelog](CHANGELOG.md) and [archived v0.7.0 manual](docs/README-v0.7.0.md).
+- [GitHub Actions builds](https://github.com/ReconditeBox/M5Knife/actions): clean firmware builds and downloadable artifacts.
+
+> **Version display note:** The approved v0.8.23 firmware still shows **v0.8.18** in its small top header due to a cosmetic hard-coded label. **About** and **Status** report the actual **0.8.23-dev** firmware constant. See the manual's known-issues section.
+
 ## Features
 
 - **Files:** SD card browser, small text-file viewer/editor, file operations, and guarded FAT32 formatting.
@@ -53,4 +61,4 @@ The firmware includes `src/splash.jpg` and `src/icons.bin` as embedded flash ass
 
 ## Project history
 
-The original v0.7.0 manual is retained as [docs/README-v0.7.0.md](docs/README-v0.7.0.md) for reference. Its older instructions, especially for HTTP credentials, SD formatting, Wi-Fi and Bluetooth, do **not** describe current behaviour. See [CHANGELOG.md](CHANGELOG.md) for the subsequent features and fixes.
+The original v0.7.0 manual remains archived as [docs/README-v0.7.0.md](docs/README-v0.7.0.md). Its older instructions do **not** describe current behaviour. Read the [v0.8.23 manual](docs/MANUAL-v0.8.23.md) for current controls, configuration and troubleshooting; consult [CHANGELOG.md](CHANGELOG.md) for the development history.
