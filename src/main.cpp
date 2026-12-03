@@ -10,6 +10,7 @@
 #include <USBMSC.h>
 #include <tusb.h>
 #include <WiFi.h>
+#include <ESPmDNS.h>
 #include <WebServer.h>
 #include <Preferences.h>
 #include <lwip/sockets.h>
@@ -20,9 +21,13 @@
 #include <BLEDevice.h>
 #include <BLEScan.h>
 #include <cstring>
+#include <ctype.h>
 #include <vector>
 #include <algorithm>
+#include <new>
 #include <time.h>
+#include "sd_fat32_formatter.h"
+#include "connection_history_page.h"
 
 // Embedded by PlatformIO into flash; these symbols are generated from src/splash.jpg.
 extern const uint8_t splashJpgStart[] asm("_binary_src_splash_jpg_start");
@@ -42,9 +47,11 @@ static constexpr uint16_t MUTED = 0x8410, SEL = 0x020E, WARN = 0xFD20;
 // Consistent red menu focus; retain the original green for status/success.
 static constexpr uint16_t MENU_RED = 0xF800, MENU_RED_DARK = 0xA800;
 static constexpr uint16_t MENU_SELECT_BG = 0x3002, MENU_EDGE = 0x4208;
+static constexpr const char* M5KNIFE_VERSION="0.8.23-dev";
+static constexpr const char* M5KNIFE_BUILD=__DATE__ " " __TIME__;
 
 using Keys = Keyboard_Class::KeysState;
-enum class Screen { Home, Files, Viewer, Disk, Usb, Input, Confirm, Message, Wifi, Network, NetInfo, NetInput, NetResult, Bluetooth, Infrared, IrManual, IrEdit, IrRemote, IrLibrary, Status, WifiPassword, WifiConnecting, About, AboutQr, Settings, Editor, EditorSearch, EditorExit, HttpFiles };
+enum class Screen { Home, Files, Viewer, Disk, FormatWarn, FormatConfirm, Usb, ConnectionLogger, Input, Confirm, Message, Wifi, Network, NetInfo, NetInput, NetResult, WifiAnalyzer, WifiAp, WifiChannels, WifiSignal, Bluetooth, BluetoothMenu, BluetoothKeyboard, BleDetails, BleConnecting, BleServices, BleChars, BleChar, Infrared, IrManual, IrEdit, IrRemote, IrLibrary, Status, WifiPassword, WifiConnecting, About, AboutQr, Settings, Editor, EditorSearch, EditorExit, HttpFiles, HttpPortEdit };
 enum class Action { None, Mkdir, Rename, Delete, NewText };
 struct Entry { String name; bool dir; uint64_t size; };
 
@@ -57,11 +64,16 @@ static std::vector<Entry> entries;
 static String fileScanError;
 static String cwd = "/", inputText, message, selectedPath;
 static bool sdReady = false;
+// SD must never be handed to USB MSC or formatted while logging.
+static bool connLoggerGuardActive=false;
 static size_t selected = 0, scrollPos = 0;
 static int homeIndex = 0, diskIndex = 0;
+static String sdFormatText;
 static int statusScroll=0;
 static int aboutScroll=0;
 static int settingsIndex=0, viewerTop=0, editorLine=0, editorColumn=0;
+static uint16_t httpPort=80; // Persistent HTTP listener port, default matches old versions.
+static String httpPortInput;
 static bool autoWifi=true, ntpEnabled=true, keyBeepEnabled=false;
 static int brightness=128, sleepMinutes=0, tzHours=0;
 static uint32_t lastInteraction=0;
@@ -70,20 +82,59 @@ static bool editorDirty=false, editorSearchMode=false;
 static bool ntpStarted=false;
 static bool waitingKeyRelease = false;
 static uint32_t keyBeepNoticeAt=0;
+// Sample the battery without touching SD, USB or radio task state.
+// The popup is non-modal: MSC safe-eject and keyboard/network servicing continue.
+static int batteryReportedPercent=-1;  // -1 means no reliable reading yet
+static bool batteryAlertLatched=false;
+static uint32_t batteryNextSample=0;
+static uint32_t batteryAlertUntil=0;
+static constexpr int BATTERY_LOW_THRESHOLD=5;
+static constexpr int BATTERY_REARM_THRESHOLD=9;
+static constexpr uint32_t BATTERY_SAMPLE_MS=5000;
+static constexpr uint32_t BATTERY_POPUP_MS=8000;
+static bool batteryIsLow(){
+  return batteryReportedPercent>=0 && batteryReportedPercent<=BATTERY_LOW_THRESHOLD;
+}
+static bool batteryPopupActive(){
+  return batteryAlertUntil!=0 && (int32_t)(batteryAlertUntil-millis())>0;
+}
+
 struct ScanEntry { String label; int rssi; bool secured; };
 static std::vector<ScanEntry> scanEntries;
 static size_t scanSelection = 0, scanScroll = 0;
 static String scanStatus;
 static bool bleInitialized = false;
+static void bleExplorerResetScan();
+static void bleExplorerCapture(BLEAdvertisedDevice&);
 static int netMenuIndex=0;
-static WebServer httpFiles(80);
-static bool httpRunning=false,httpUploadFailed=false,httpRoutesRegistered=false;
+// A new server instance is constructed for each HTTP session so its listen
+// port can change without rebooting or modifying PlatformIO settings.
+static WebServer* httpFiles=nullptr;
+static bool httpRunning=false,httpUploadFailed=false;
 static bool httpHotspotActive=false;
 static uint8_t httpQrMode=0; // 0 status, 1 WiFi join QR, 2 HTTP URL QR
 static String hotspotSsid="M5Knife", hotspotPassword="M5Knife1234";
-static String httpPassword="1234",httpUploadPath;
+static String httpAccessCode,httpLastAccessCode,httpUploadPath;
+// Browser-only PIN login. Never use the six digits as a reusable bearer token:
+// each authenticated browser instead receives an unpredictable, HTTP-only cookie.
+struct HttpSession { String token; uint32_t lastUsed=0; };
+static HttpSession httpSessions[4];
+static constexpr uint32_t HTTP_SESSION_IDLE_MS=12UL*60UL*60UL*1000UL;
+static constexpr const char* HTTP_COOKIE_NAME="M5K_SESSION";
+static bool httpMdnsActive=false;
+static String httpMdnsHostname; // Actual MAC-derived name advertised for this HTTP session
 static File httpUploadFile;
+static File httpFindOpenFolder;
 static uint32_t httpRequests=0;
+// Incremental search runs one directory per browser request, keeping G0 alive.
+static std::vector<String> httpFindDirs;
+static size_t httpFindNext=0,httpFindEntries=0,httpFindMatches=0;
+static uint32_t httpFindToken=0;
+static bool httpFindTruncated=false;
+static String httpFindLower;
+static constexpr size_t HTTP_FIND_MAX_DIRS=256;
+static constexpr size_t HTTP_FIND_MAX_ENTRIES=20000;
+static constexpr size_t HTTP_FIND_MAX_RESULTS=200;
 static bool netPingMode=false;
 static int netTool=0;
 static size_t netResultScroll=0;
@@ -150,20 +201,57 @@ static void irSend(uint16_t address,uint8_t command,bool samsung=false) {
 static String wifiTarget, wifiPassword;
 static uint32_t wifiConnectStarted = 0;
 static constexpr uint32_t WIFI_CONNECT_TIMEOUT_MS = 18000;
+// Bounded auto-connect attempts: an absent saved AP must never monopolise the
+// radio and prevent a Wi-Fi scan. Other saved networks are tried in turn.
+static constexpr uint32_t WIFI_AUTO_ATTEMPT_MS = 12000;
+static constexpr uint32_t WIFI_AUTO_RETRY_MS = 60000;
+static bool wifiAutoAttemptActive = false;
+static size_t wifiAutoRecordIndex = 0;
+static uint32_t wifiAutoAttemptStarted = 0;
+static uint32_t wifiAutoNextAt = 0;
 static void draw();
 static void irLoadLibrary();
 static void beginWifiConnection(); // Used by SD WiFi config loader.
 static void showMessage(const String&, Screen);
 
+// Give manual scanning and manual connections priority over background retries.
+// A failed STA connection attempt (including library auto-reconnect) can
+// prevent the ESP32 driver from completing a scan. Do not drop a real link.
+static void wifiPauseAutomaticConnection() {
+  wifiAutoAttemptActive=false;
+  wifiAutoRecordIndex=0;
+  wifiAutoNextAt=millis()+WIFI_AUTO_RETRY_MS;
+  if(WiFi.status()==WL_CONNECTED){
+    // An auto-connect may have succeeded just before the user opened Scan.
+    // Preserve normal reconnect behaviour for this already working link.
+    WiFi.setAutoReconnect(true);
+  }else{
+    WiFi.setAutoReconnect(false);
+    WiFi.disconnect(false,false); // Keep Wi-Fi STA enabled and NVS intact.
+    delay(120);                  // Give the driver time to cancel its scan/connect.
+  }
+}
+
 static void scanWifi() {
+  // Opening Wi-Fi Scan must work even if the boot-time saved SSID is absent.
+  wifiPauseAutomaticConnection();
   scanEntries.clear(); scanSelection=scanScroll=0;
   screen=Screen::Wifi;
   scanStatus="Scanning WiFi...";
   draw();
   WiFi.mode(WIFI_STA);
-  // Scanning must not forcibly disconnect an established connection.
+  WiFi.scanDelete();
   int count=WiFi.scanNetworks(false,true);
-  if (count<0) scanStatus="WiFi scan failed";
+  // A connection attempt may have just been cancelled; retry a failed scan
+  // once after resetting the disconnected station. Never drop a live link.
+  if(count<0 && WiFi.status()!=WL_CONNECTED){
+    WiFi.setAutoReconnect(false);
+    WiFi.disconnect(false,false);
+    delay(200);
+    WiFi.scanDelete();
+    count=WiFi.scanNetworks(false,true);
+  }
+  if (count<0) scanStatus="Scan failed - press R retry";
   else {
     for (int i=0;i<count && i<64;++i) {
       String name=WiFi.SSID(i);
@@ -176,11 +264,12 @@ static void scanWifi() {
   draw();
 }
 static void scanBluetooth() {
+  bleExplorerResetScan();
   scanEntries.clear(); scanSelection=scanScroll=0;
   screen=Screen::Bluetooth;
   scanStatus="Scanning BLE...";
   draw();
-  if (!bleInitialized) { BLEDevice::init(""); bleInitialized=true; }
+  if (!bleInitialized) { BLEDevice::init("M5Knife Keyboard"); bleInitialized=true; }
   BLEScan* scanner=BLEDevice::getScan();
   scanner->setActiveScan(true);
   BLEScanResults results=scanner->start(4,false);
@@ -190,6 +279,7 @@ static void scanBluetooth() {
     String name=d.haveName()?String(d.getName().c_str()):String(d.getAddress().toString().c_str());
     if (!name.length()) name="Unknown BLE";
     scanEntries.push_back({name,d.getRSSI(),false});
+    bleExplorerCapture(d); // snapshot metadata before BLEScanResults is freed
   }
   scanStatus=String(total)+" BLE device(s)";
   scanner->clearResults();
@@ -201,6 +291,8 @@ static bool usbActive = false;
 static bool usbConfigured = false;
 static bool usbStarted = false;
 static bool usbPhysicallyAttached = false;
+// The USB pull-up being enabled does NOT mean a PC has enumerated this device.
+static bool usbLastHostMounted = false;
 static volatile bool usbSuspended = false;
 static uint32_t usbSectorCount = 0;
 static uint8_t probeSector[512];
@@ -234,7 +326,7 @@ static void recordMSC(bool write, uint32_t elapsed, bool success) {
   portEXIT_CRITICAL(&mscStatsMux);
 }
 
-static volatile bool usbEjected = false, usbConnected = false, usbWriting = false;
+static volatile bool usbEjected = false, usbWriting = false;
 static uint32_t sdCheckAt = 0;
 static constexpr uint32_t SD_CHECK_INTERVAL = 2500;
 // MSC callbacks run in the USB task, never access the FAT filesystem while active.
@@ -287,8 +379,6 @@ static bool mscStartStop(uint8_t, bool start, bool eject) {
 }
 static void usbEvent(void*, esp_event_base_t base, int32_t event, void*) {
   if (base != ARDUINO_USB_EVENTS) return;
-  if (event == ARDUINO_USB_STARTED_EVENT) usbConnected = true;
-  if (event == ARDUINO_USB_STOPPED_EVENT) usbConnected = false;
   if (event == ARDUINO_USB_SUSPEND_EVENT) usbSuspended = true;
   if (event == ARDUINO_USB_RESUME_EVENT) usbSuspended = false;
 }
@@ -300,65 +390,98 @@ static void drawStartupSplash(){
   const uint32_t imageBytes=(uint32_t)((uintptr_t)splashJpgEnd-(uintptr_t)splashJpgStart);
   d.drawJpg(splashJpgStart,imageBytes,0,0);
 }
+// Fit text to the small 240px display without splitting a UTF-8 code point.
+// Font0 mostly uses 6px glyphs. The per-line budgets keep clear of the
+// scrollbar and screen edge; truncated names retain their useful beginning.
+static String uiShortText(const String& text,size_t maxBytes){
+  if(text.length()<=maxBytes)return text;
+  if(maxBytes<=3)return text.substring(0,maxBytes);
+  size_t end=maxBytes-3;
+  while(end>0 && (((uint8_t)text[end])&0xC0)==0x80)--end;
+  return text.substring(0,end)+"...";
+}
 static void header(const char* text) {
-  if(uiRefreshInPlace)return; // Only dynamic content changes on a navigation key.
-  auto& d = M5Cardputer.Display;
+  if(uiRefreshInPlace)return; // Preserve static chrome during list navigation.
+  auto& d=M5Cardputer.Display;
   d.fillScreen(BG);
-  d.fillRect(0, 0, 240, 19, 0x0205);
-  d.setTextColor(screen==Screen::Home?MENU_RED:ACCENT,0x0205);
+  d.fillRect(0,0,240,19,0x0205);
   d.setTextSize(1);
-  d.drawString("M5KNIFE 0.8.0", 5, 5);
-  d.setTextColor(FG, 0x0205);
-  // Reserve the top-right of every screen for compact status icons.
-  d.drawRightString(text, 185, 5);
-  if (sdReady) {
-    // MicroSD card silhouette, 12x12.
-    const int x=196, y=3;
-    d.drawLine(x+3,y,x+11,y,MUTED);
-    d.drawLine(x+11,y,x+11,y+12,MUTED);
-    d.drawLine(x+11,y+12,x,y+12,MUTED);
-    d.drawLine(x,y+12,x,y+3,MUTED);
-    d.drawLine(x,y+3,x+3,y,MUTED);
-    d.fillRect(x+3,y+5,6,4,ACCENT);
-  }
-  if (WiFi.status()==WL_CONNECTED) {
-    // WiFi arcs and dot: green when connected, hidden otherwise.
-    const int x=224, y=12;
-    d.drawArc(x,y,9,8,220,320,ACCENT);
-    d.drawArc(x,y,6,5,220,320,ACCENT);
-    d.fillCircle(x,y,2,ACCENT);
-  }
-  // Keep the red accent clear of the SD/Wi-Fi icons on the right.
+  d.setTextColor(screen==Screen::Home?MENU_RED:ACCENT,0x0205);
+  d.drawString("M5KNIFE",5,5);
+  d.setTextColor(MUTED,0x0205);
+  d.drawString("v0.8.18",56,5);
+  // Title is right-aligned, never overlapping the brand or SD/WiFi icons.
+  d.setTextColor(FG,0x0205);
+  d.drawRightString(uiShortText(String(text),15),188,5);
+  const int sx=196,sy=3;
+  const uint16_t sdInk=sdReady?MUTED:0x4208;
+  d.drawLine(sx+3,sy,sx+11,sy,sdInk);
+  d.drawLine(sx+11,sy,sx+11,sy+12,sdInk);
+  d.drawLine(sx+11,sy+12,sx,sy+12,sdInk);
+  d.drawLine(sx,sy+12,sx,sy+3,sdInk);
+  d.drawLine(sx,sy+3,sx+3,sy,sdInk);
+  if(sdReady)d.fillRect(sx+3,sy+5,6,4,ACCENT);
+  else d.drawRect(sx+3,sy+5,6,4,0x4208);
+  // Grey outline means not connected; green means linked.
+  const uint16_t wifiInk=WiFi.status()==WL_CONNECTED?ACCENT:0x4208;
+  const int wx=224,wy=12;
+  d.drawArc(wx,wy,9,8,220,320,wifiInk);
+  d.drawArc(wx,wy,6,5,220,320,wifiInk);
+  d.fillCircle(wx,wy,2,wifiInk);
   d.drawFastHLine(0,18,188,0x2804);
   d.drawFastHLine(0,18,screen==Screen::Home?94:32,MENU_RED_DARK);
 }
 static void footer(const String& text) {
   if(uiRefreshInPlace)return;
   uiLastFooter=text;
-  auto& d = M5Cardputer.Display;
-  d.fillRect(0, 120, 240, 15, 0x0205);
+  auto& d=M5Cardputer.Display;
+  d.fillRect(0,120,240,15,0x0205);
   d.drawFastHLine(0,120,240,screen==Screen::Home?0x3802:0x2104);
-  d.setTextColor(MUTED, 0x0205);
-  d.drawString(text, 4, 123);
+  d.setTextSize(1);
+  d.setTextColor(MUTED,0x0205);
+  if(batteryIsLow()){
+    // Keep a persistent warning even after the eight-second popup fades.
+    d.drawString(uiShortText(text,27),4,123);
+    d.setTextColor(WARN,0x0205);
+    d.drawRightString(String("LOW ")+String(batteryReportedPercent)+"%",236,123);
+  }else d.drawString(uiShortText(text,38),4,123);
 }
-static void line(int y, const String& s, bool active=false, uint16_t color=FG) {
-  auto& d = M5Cardputer.Display;
-  // Viewer cursor underline extends one pixel below the ordinary row box.
+static void drawBatteryAlertOverlay(){
+  if(!batteryPopupActive())return;
+  auto& d=M5Cardputer.Display;
+  const uint16_t panel=0x2002;
+  d.fillRoundRect(15,40,210,65,8,panel);
+  d.drawRoundRect(15,40,210,65,8,WARN);
+  d.setTextColor(WARN,panel);
+  d.setTextSize(1);
+  d.drawCenterString("LOW BATTERY",120,47);
+  d.setTextSize(2);
+  d.drawCenterString(String(batteryReportedPercent)+"%",120,61);
+  d.setTextSize(1);
+  d.setTextColor(FG,panel);
+  d.drawCenterString("Connect USB power",120,91);
+}
+
+static void line(int y,const String& s,bool active=false,uint16_t color=FG) {
+  auto& d=M5Cardputer.Display;
+  // Always clear the previous contents of a navigation row, including
+  // characters left over when a row changes from a long to a short label.
   if(uiRefreshInPlace)d.fillRect(3,y-2,234,screen==Screen::Viewer?14:13,BG);
-  // The file editor uses this helper to mark the caret line; preserve its
-  // established green style. Red focus is reserved for selectable menus.
   const bool menuFocus=active && screen!=Screen::Viewer;
   if(active)d.fillRoundRect(3,y-2,234,13,3,menuFocus?MENU_SELECT_BG:SEL);
   if(menuFocus)d.fillRect(4,y,3,9,MENU_RED);
+  d.setTextSize(1);
   d.setTextColor(active?(menuFocus?0xFFFF:ACCENT):color,
                  active?(menuFocus?MENU_SELECT_BG:SEL):BG);
-  d.drawString(s,menuFocus?11:7,y);
+  d.drawString(uiShortText(s,menuFocus?37:38),menuFocus?11:7,y);
 }
 // Thin right-edge scrollbar; visible only when a list has hidden rows.
 static void scrollIndicator(int total,int visible,int first,int top=21,int height=95){
-  if(total<=visible)return;
   auto& d=M5Cardputer.Display;
   constexpr int x=238;
+  // Clear an old thumb when lists scroll or shrink without a full redraw.
+  if(uiRefreshInPlace)d.fillRect(x,top,2,height,BG);
+  if(total<=visible)return;
   d.drawFastVLine(x,top,height,0x2308);
   d.drawFastVLine(x+1,top,height,0x2308);
   const int thumb=std::max(9,height*visible/total);
@@ -380,6 +503,11 @@ static String childPath(const String& name) {
   return cwd == "/" ? "/" + name : cwd + "/" + name;
 }
 static bool mountSd() {
+  // Release the HTTP search's open directory handle before resetting FAT.
+  // Search state belongs to one HTTP session; abort it if media is reset.
+  if(httpFindOpenFolder)httpFindOpenFolder.close();
+  httpFindDirs.clear();httpFindLower="";httpFindNext=0;
+  ++httpFindToken;
   // SD.begin() alone is not sufficient to declare the card usable.
   sdReady = false;
   SD.end();
@@ -402,6 +530,12 @@ static bool mountSd() {
 static bool probeSd() {
   if (!sdReady) return mountSd();
   if (SD.cardType()==CARD_NONE || !SD.cardSize() || !SD.readRAW(probeSector, 0)) {
+    // HTTP may have a directory open for incremental filename search.
+    // Never call SD.end() with that live handle.  loop() will then stop
+    // the HTTP service and report the missing card to the user.
+    if(httpFindOpenFolder)httpFindOpenFolder.close();
+    httpFindDirs.clear();httpFindLower="";httpFindNext=0;
+    ++httpFindToken;
     sdReady=false;
     SD.end();
     return false;
@@ -416,7 +550,14 @@ static String activeConfig;
 static String configError;
 static bool nvsReady=false;
 static bool httpCredentialsReady=false;
-static String httpLockReason="Secure credentials unavailable";
+static String httpLockReason="Access code unavailable";
+static uint8_t httpFailedLogins=0;
+static uint32_t httpFailureWindowAt=0,httpLockedUntil=0;
+static bool httpCodeValid(const String& code){
+  if(code.length()!=6)return false;
+  for(char c:code)if(c<'0'||c>'9')return false;
+  return true;
+}
 // Validate all incoming config before replacing the last working NVS copy.
 // Unknown section keys are retained for compatibility with older firmware.
 static bool configNumber(const String& value,int lowest,int highest){
@@ -480,14 +621,18 @@ static bool configValidate(const String& data){
         configError="Invalid TZ_HOURS";return false;
       }
     }else if(section=="HTTPD"){
-      if(key=="USERNAME"&&(value.isEmpty()||value.length()>64||
-                            value.indexOf(':')>=0)){
-        configError="Invalid HTTP username";return false;
-      }
-      // "1234" is permitted only as legacy input; upgraded automatically.
+      // Obsolete USERNAME keys from older exports are ignored on import
+      // and removed from NVS during credential migration.
+      // Existing v0.8.5 passwords remain valid only during one-time migration.
       if(key=="PASSWORD"&&value!="1234"&&
          (value.length()<8||value.length()>64)){
-        configError="HTTP password needs 8-64 chars";return false;
+        configError="Invalid legacy HTTP password";return false;
+      }
+      if(key=="ACCESS_CODE"&&!httpCodeValid(value)){
+        configError="HTTP access code needs exactly six digits";return false;
+      }
+      if(key=="PORT"&&!configNumber(value,1,65535)){
+        configError="HTTP port must be 1-65535";return false;
       }
     }else if(section=="HOTSPOT"){
       if(key=="SSID"&&(value.isEmpty()||value.length()>32)){
@@ -545,7 +690,6 @@ static bool configImportSd(){
   return configApply(data);
 }
 
-static String httpUsername="m5knife";
 static bool configReadFile(const char* path,String& out){
   File f=SD.open(path,FILE_READ);
   if(!f)return false;
@@ -626,6 +770,22 @@ static String configWithValue(String original,const String& section,
   if(!found)updated+=prefix+value+"\n";
   return configWithSection(original,section,updated);
 }
+// Remove the obsolete long HTTP password when migrating to a six-digit code.
+// Other configuration keys/sections are preserved.
+static String configWithoutValue(String original,const String& section,const String& key){
+  String body=configSection(original,section);
+  String updated;
+  const String prefix=key+"=";
+  int offset=0;
+  while(offset<(int)body.length()){
+    int end=body.indexOf('\n',offset);
+    if(end<0)end=body.length();
+    String row=body.substring(offset,end);
+    if(!row.startsWith(prefix)&&!row.isEmpty())updated+=row+"\n";
+    offset=end+1;
+  }
+  return configWithSection(original,section,updated);
+}
 // [WIFI] in /M5KNIFE.CFG uses SSID1/PASS1, SSID2/PASS2, etc.
 // Preserve spaces and punctuation in values; no trimming or comment parsing.
 struct WifiRecord { String ssid, pass; };
@@ -667,6 +827,20 @@ static bool readWifiRecords(std::vector<WifiRecord>& records) {
     if(hasName[i]&&hasPassword[i]&&names[i].length()>0&&names[i].length()<=32&&passwords[i].length()<=63)
       records.push_back({names[i],passwords[i]});
   return true;
+}
+// Use an explicitly saved [WIFI] password for a matching scanned SSID.
+// Do not use an empty saved password for a secured network; the user can
+// enter a new password instead. Passwords are never printed on the scanner.
+static bool savedWifiPasswordFor(const String& ssid, String& password) {
+  std::vector<WifiRecord> records;
+  if(!readWifiRecords(records))return false;
+  for(const auto& item:records){
+    if(item.ssid==ssid && !item.pass.isEmpty()){
+      password=item.pass;
+      return true;
+    }
+  }
+  return false;
 }
 static bool writeWifiRecords(const std::vector<WifiRecord>& records) {
   String body;
@@ -723,7 +897,7 @@ static void readSettings(){
   // before applying the new config so none leak from the previous config.
   autoWifi=true;ntpEnabled=true;keyBeepEnabled=false;
   brightness=128;sleepMinutes=0;tzHours=0;
-  httpUsername="m5knife";httpPassword="1234";
+  httpAccessCode="";httpPort=80;
   String data=activeConfig;
   if(data.isEmpty())return;
   String block=configSection(data,"SETTINGS");
@@ -749,8 +923,8 @@ static void readSettings(){
     if(row.endsWith("\r"))row.remove(row.length()-1);
     int equal=row.indexOf('=');if(equal<0)continue;
     String key=row.substring(0,equal),value=row.substring(equal+1);
-    if(key=="USERNAME"&&value.length()&&value.length()<=64)httpUsername=value;
-    if(key=="PASSWORD"&&value.length()&&value.length()<=64)httpPassword=value;
+    if(key=="ACCESS_CODE"&&httpCodeValid(value))httpLastAccessCode=value;
+    if(key=="PORT"&&configNumber(value,1,65535))httpPort=(uint16_t)value.toInt();
   }
   // Optional [HOTSPOT] config in the same NVS-backed M5KNIFE.CFG.
   // Missing or invalid values use the built-in defaults, including on re-import.
@@ -770,37 +944,75 @@ static void readSettings(){
        value.indexOf('\r')<0 && value.indexOf('\n')<0)hotspotPassword=value;
   }
 }
-// Legacy firmware published the same HTTP/hotspot passwords for every device.
-// Generate new device-specific credentials once and store them in NVS; leave
-// explicitly configured credentials untouched. Fail closed if NVS cannot save.
+// The hotspot remains protected by a persistent WPA2 password. HTTP uses a
+// fresh six-digit session code; only the PREVIOUS code is stored in NVS so a
+// subsequent server launch (even after reboot) cannot repeat it.
 static String generatedPassword(size_t count){
   const char alphabet[]="ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
   String out;out.reserve(count);
   for(size_t i=0;i<count;++i)out+=alphabet[esp_random()%(sizeof(alphabet)-1)];
   return out;
 }
+static String generatedAccessCode(){
+  char code[7];
+  snprintf(code,sizeof(code),"%06lu",(unsigned long)(esp_random()%1000000UL));
+  return String(code);
+}
 static bool hardenCredentials(){
   httpCredentialsReady=false;
-  httpLockReason="Secure credentials unavailable";
+  httpLockReason="Credentials unavailable";
   if(!nvsReady){
     configError="NVS unavailable for credentials";
     httpLockReason=configError;return false;
   }
-  const bool rotateHttp=httpPassword=="1234"||httpPassword.length()<8;
   const bool rotateHotspot=hotspotPassword=="M5Knife1234" ||
                            hotspotPassword.length()<8;
-  if(rotateHttp||rotateHotspot){
-    const String newHttp=rotateHttp?generatedPassword(16):httpPassword;
+  const String legacy=configSection(activeConfig,"HTTPD");
+  const bool removeLegacy=legacy.indexOf("PASSWORD=")>=0;
+  const bool removeOldCode=legacy.indexOf("ACCESS_CODE=")>=0;
+  const bool removeUsername=legacy.indexOf("USERNAME=")>=0;
+  if(rotateHotspot||removeLegacy||removeOldCode||removeUsername){
     const String newHotspot=rotateHotspot?generatedPassword(16):hotspotPassword;
     String updated=activeConfig;
-    if(rotateHttp)updated=configWithValue(updated,"HTTPD","PASSWORD",newHttp);
+    if(removeLegacy)updated=configWithoutValue(updated,"HTTPD","PASSWORD");
+    if(removeOldCode)updated=configWithoutValue(updated,"HTTPD","ACCESS_CODE");
+    if(removeUsername)updated=configWithoutValue(updated,"HTTPD","USERNAME");
     if(rotateHotspot)updated=configWithValue(updated,"HOTSPOT",
                                                "PASSWORD",newHotspot);
     if(!configApply(updated)){httpLockReason=configError;return false;}
-    httpPassword=newHttp;hotspotPassword=newHotspot;
+    hotspotPassword=newHotspot;
   }
-  if(!configValidate(activeConfig)){httpLockReason=configError;return false;}
+  httpAccessCode=""; // No active session yet.
+  if(!configValidate(activeConfig)){
+    httpLockReason="Invalid configuration";return false;
+  }
   httpCredentialsReady=true;httpLockReason="";
+  return true;
+}
+// A code never survives server shutdown. Save only its numeric value as the
+// previous code; fail closed when NVS cannot retain it.
+static bool httpNewSessionCode(){
+  if(!nvsReady)return false;
+  Preferences prefs;
+  if(!prefs.begin("m5knife",false))return false;
+  const uint32_t last=prefs.getUInt("http_last",1000000U);
+  String newCode=generatedAccessCode();
+  for(int retry=0;retry<8 &&
+      (newCode==httpLastAccessCode || newCode.toInt()==(int)last);++retry)
+    newCode=generatedAccessCode();
+  if(newCode==httpLastAccessCode || newCode.toInt()==(int)last){
+    uint32_t next=(last<1000000U?last:(uint32_t)httpLastAccessCode.toInt());
+    do{
+      next=(next+1)%1000000U;
+      newCode=String(next);
+      while(newCode.length()<6)newCode="0"+newCode;
+    }while(newCode==httpLastAccessCode || next==last);
+  }
+  const size_t saved=prefs.putUInt("http_last",(uint32_t)newCode.toInt());
+  prefs.end();
+  if(saved!=sizeof(uint32_t))return false;
+  httpLastAccessCode=newCode;
+  httpAccessCode=newCode;
   return true;
 }
 static bool saveSettings(){
@@ -852,14 +1064,67 @@ static void startNtp(){
   }
 }
 static void autoConnectWifi(){
-  if(!autoWifi||WiFi.status()==WL_CONNECTED)return;
+  if(!autoWifi||httpHotspotActive||WiFi.status()==WL_CONNECTED)return;
+  // Schedule rather than block setup/HTTP teardown. A saved SSID may be out
+  // of range; a background attempt must have a finite end and release radio.
+  wifiAutoAttemptActive=false;
+  wifiAutoRecordIndex=0;
+  wifiAutoNextAt=millis();
+}
+static void wifiAutomaticTick(){
+  if(!autoWifi||httpHotspotActive)return;
+  // Never race a scan, password entry, manual join, or Wi-Fi analyser.
+  if(screen==Screen::Wifi || screen==Screen::WifiPassword ||
+     screen==Screen::WifiConnecting || screen==Screen::WifiAnalyzer ||
+     screen==Screen::WifiAp || screen==Screen::WifiChannels ||
+     screen==Screen::WifiSignal)return;
+  const uint32_t now=millis();
+  if(WiFi.status()==WL_CONNECTED){
+    if(wifiAutoAttemptActive){
+      wifiAutoAttemptActive=false;
+      WiFi.setAutoReconnect(true); // Maintain an established network normally.
+      Serial.println("[WiFi] Saved network connected");
+    }
+    wifiAutoRecordIndex=0;
+    wifiAutoNextAt=now+WIFI_AUTO_RETRY_MS;
+    return;
+  }
+  if(wifiAutoAttemptActive){
+    if((uint32_t)(now-wifiAutoAttemptStarted)<WIFI_AUTO_ATTEMPT_MS)return;
+    // The SSID could not be reached. Stop this association/reconnect attempt
+    // before moving to the next saved network or permitting manual scanning.
+    WiFi.setAutoReconnect(false);
+    WiFi.disconnect(false,false);
+    Serial.println("[WiFi] Saved network timeout; trying next if available");
+    wifiAutoAttemptActive=false;
+    ++wifiAutoRecordIndex;
+    wifiAutoNextAt=millis()+250;
+    return;
+  }
+  if((int32_t)(now-wifiAutoNextAt)<0)return;
   std::vector<WifiRecord> saved;
-  if(!readWifiRecords(saved)||saved.empty())return;
-  wifiTarget=saved[0].ssid;wifiPassword=saved[0].pass;
+  if(!readWifiRecords(saved)||saved.empty()){
+    wifiAutoNextAt=now+WIFI_AUTO_RETRY_MS;
+    return;
+  }
+  if(wifiAutoRecordIndex>=saved.size()){
+    // All saved SSIDs failed. Don't reconnect continuously: leave the radio
+    // free, retry the list in a minute, and always permit manual scanning.
+    wifiAutoRecordIndex=0;
+    wifiAutoNextAt=now+WIFI_AUTO_RETRY_MS;
+    return;
+  }
+  const WifiRecord& candidate=saved[wifiAutoRecordIndex];
+  wifiTarget=candidate.ssid;
+  wifiPassword=candidate.pass;
   WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(false); // Do not let the library loop indefinitely.
   WiFi.begin(wifiTarget.c_str(),wifiPassword.c_str());
-  wifiConnectStarted=millis();
-  // Startup connection is asynchronous; the user can keep using the menu.
+  wifiAutoAttemptStarted=millis();
+  wifiAutoAttemptActive=true;
+  Serial.printf("[WiFi] Trying saved network %u/%u: %s\n",
+                (unsigned)(wifiAutoRecordIndex+1),(unsigned)saved.size(),
+                wifiTarget.c_str());
 }
 static void drawSettings(){
   header("SETTINGS");
@@ -872,17 +1137,31 @@ static void drawSettings(){
     "Save settings",
     "Sync time now",
     "Import config from SD",
-    "Export config to SD"
+    "Export config to SD",
+    "HTTP port: "+String(httpPort)+" (Enter edit)"
   };
   // Seven lines fit between the 19px header and 15px footer.
   const int first=std::max(0,settingsIndex-6);
-  for(int i=first;i<9 && i<first+7;i++)
+  for(int i=first;i<10 && i<first+7;i++)
     line(22+(i-first)*14,rows[i],i==settingsIndex);
-  scrollIndicator(9,7,first);
-  footer("Up/Down select  Left/Right edit");
+  scrollIndicator(10,7,first);
+  footer(settingsIndex==9?"Enter edit HTTP port  B/G0 back":
+                          "Up/Down select  Left/Right edit");
+}
+static void drawHttpPortEdit(){
+  header("HTTP PORT");
+  line(26,"TCP port (1-65535):",false,ACCENT);
+  line(48,httpPortInput+"_",false,FG);
+  line(76,"Default: 80",false,MUTED);
+  footer("Enter save  Del erase  Fn+` cancel");
 }
 static void settingsActivate(int delta){
-  if(settingsIndex==0)autoWifi=!autoWifi;
+  if(settingsIndex==0){
+    autoWifi=!autoWifi;
+    if(!autoWifi){
+      if(wifiAutoAttemptActive)wifiPauseAutomaticConnection();
+    }else autoConnectWifi();
+  }
   else if(settingsIndex==1){ntpEnabled=!ntpEnabled;ntpStarted=false;}
   else if(settingsIndex==2){tzHours=constrain(tzHours+delta,-12,14);ntpStarted=false;}
   else if(settingsIndex==3)brightness=constrain(brightness+delta*16,20,255);
@@ -902,6 +1181,10 @@ static void settingsActivate(int delta){
     if(configExportSd())showMessage("Exported M5KNIFE.CFG",Screen::Settings);
     else showMessage("Export failed: "+configError,Screen::Settings);
     return;
+  }
+  else if(settingsIndex==9){
+    httpPortInput=String(httpPort);
+    screen=Screen::HttpPortEdit;draw();return;
   }
   applySettings();
   uiRefreshInPlace=true;
@@ -1059,7 +1342,7 @@ static void drawHomeTile(int slot,int index,bool active,bool iconsOk){
 static void drawHome(){
   header("TOOLS");
   auto& d=M5Cardputer.Display;
-  const int first=std::min(6,std::max(0,homeIndex-1));
+  const int first=(homeIndex/3)*3;
   const bool iconsOk=(uint32_t)((uintptr_t)iconJpgEnd-
                                  (uintptr_t)iconJpgStart)>=ICON_OFFSETS[9];
   static int previousFirst=-1,previousSelection=-1;
@@ -1076,22 +1359,29 @@ static void drawHome(){
   previousFirst=first;
   previousSelection=homeIndex;
 
-  // One unobtrusive navigation strip: left/right hints, position, nine ticks.
+  // Fixed groups keep the icons stationary while moving within a page.
+  // The strip provides group context, tool number and battery at a glance.
+  static const char* const groups[]={"FILES + WIFI","NETWORK + RADIO","SYSTEM"};
   d.fillRect(0,104,240,16,BG);
   const uint16_t leftInk=homeIndex>0?MENU_RED:0x4208;
   const uint16_t rightInk=homeIndex<8?MENU_RED:0x4208;
-  d.drawLine(25,108,20,112,leftInk);
-  d.drawLine(20,112,25,116,leftInk);
-  d.drawLine(214,108,219,112,rightInk);
-  d.drawLine(219,112,214,116,rightInk);
+  d.drawLine(17,107,12,112,leftInk);
+  d.drawLine(12,112,17,117,leftInk);
+  d.drawLine(223,107,228,112,rightInk);
+  d.drawLine(228,112,223,117,rightInk);
   d.setTextColor(FG,BG);
-  d.drawCenterString(String(homeIndex+1)+" / 9",120,105);
+  d.drawString(String(homeIndex+1)+"/9",32,105);
+  d.drawCenterString(groups[first/3],120,105);
+  const int battery=constrain((int)M5.Power.getBatteryLevel(),0,100);
+  d.setTextColor(battery<=5?MENU_RED:battery<=15?WARN:MUTED,BG);
+  d.drawRightString(String(battery)+"%",210,105);
   for(int i=0;i<9;++i)
     d.fillRoundRect(74+i*12,116,8,2,1,i==homeIndex?MENU_RED:0x4208);
-  footer("LEFT/RIGHT MOVE   ENTER OPEN   G0 HOME");
+  footer("LEFT/RIGHT select  ENTER open  G0");
 }
 static void drawFiles() {
   header("FILES");
+  if(uiRefreshInPlace)M5Cardputer.Display.fillRect(3,37,234,80,BG);
   line(23, cwd.length()>38 ? "..."+cwd.substring(cwd.length()-35) : cwd, false, ACCENT);
   if (!sdReady) { line(54, "SD not mounted", false, WARN); footer("G0 menu  R retry"); return; }
   if(fileScanError.length())line(51,fileScanError,false,WARN);
@@ -1104,7 +1394,7 @@ static void drawFiles() {
     line(39+r*13, label, selected==i);
   }
   scrollIndicator((int)entries.size(),6,(int)scrollPos,37,77);
-  footer("Arrows move  B back  M disk");
+  footer("Arrows  B back  M disk/format");
 }
 static void drawWifiPassword() {
   header("WIFI PASSWORD");
@@ -1122,6 +1412,7 @@ static void drawWifiConnecting() {
   footer("G0 cancel and return home");
 }
 static void beginWifiConnection() {
+  wifiPauseAutomaticConnection();
   WiFi.mode(WIFI_STA);
   WiFi.begin(wifiTarget.c_str(),wifiPassword.c_str());
   // Hold credentials in RAM until explicitly saved or replaced.
@@ -1131,17 +1422,22 @@ static void beginWifiConnection() {
 }
 static void showWifiConnectionResult(bool connected) {
   screen=Screen::Wifi;
+  // Re-enable normal reconnection only once a manual connection succeeds.
+  WiFi.setAutoReconnect(connected);
+  wifiAutoNextAt=millis()+WIFI_AUTO_RETRY_MS;
   if (!connected) wifiPassword="";
-  scanStatus=connected ? String("Connected: ")+WiFi.localIP().toString() : "Connection failed / timed out";
+  scanStatus=connected ? String("Connected: ")+WiFi.localIP().toString() : "Connection failed - E edit password";
   draw();
 }
 
 static void drawScan(bool wifi) {
   header(wifi ? "WIFI SCAN" : "BLUETOOTH BLE");
+  if(uiRefreshInPlace)M5Cardputer.Display.fillRect(3,34,234,82,BG);
   if (wifi && WiFi.status()==WL_CONNECTED)
     line(21, String("Connected: ")+WiFi.SSID().substring(0,18),false,ACCENT);
   else line(21,scanStatus,false,ACCENT);
-  if(scanEntries.empty()) line(55,"No devices found",false,MUTED);
+  if(scanEntries.empty() && !scanStatus.startsWith("Scanning"))
+    line(55,wifi?"No WiFi networks found":"No BLE devices found",false,MUTED);
   for (int row=0;row<6;++row) {
     size_t n=scanScroll+row;
     if(n>=scanEntries.size()) break;
@@ -1152,7 +1448,7 @@ static void drawScan(bool wifi) {
     line(36+row*13,label,n==scanSelection);
   }
   scrollIndicator((int)scanEntries.size(),6,(int)scanScroll,34,79);
-  footer(wifi ? "Enter join P save L load D off" : "Arrows scroll R rescan B back");
+  footer(wifi ? "Enter join E edit P save L load" : "Enter details R rescan B back");
 }
 static String hardwareAddress(esp_mac_type_t type) {
   uint8_t mac[6] = {0};
@@ -1183,6 +1479,8 @@ static void drawStatus() {
     "Heap size: "+String(ESP.getHeapSize()/1024)+" KiB",
     "Battery: "+String(M5.Power.getBatteryLevel())+"%",
     "Battery voltage: "+String(M5.Power.getBatteryVoltage())+" mV",
+    "Firmware: "+String(M5KNIFE_VERSION),
+    "Build: "+String(M5KNIFE_BUILD),
     "Clock:",
     []()->String {struct tm t; if(!getLocalTime(&t,10))return "Not synchronised";char b[28];strftime(b,sizeof(b),"%Y-%m-%d %H:%M:%S",&t);return String(b);}()
   };
@@ -1199,9 +1497,12 @@ static void drawStatus() {
 }
 static void drawAbout() {
   header("ABOUT");
+  const String version=String("Version ")+M5KNIFE_VERSION;
+  const String build=String("Built: ")+M5KNIFE_BUILD;
   const char* rows[]={
     "M5Knife",
-    "Version 0.8.0",
+    version.c_str(),
+    build.c_str(),
     "GitHub QR: Enter / Q",
     "M5Stack Cardputer Adv",
     "Multi-function toolkit",
@@ -1227,8 +1528,8 @@ static void drawAbout() {
   if(aboutScroll<0)aboutScroll=0;
   for(int i=0;i<7 && aboutScroll+i<count;++i){
     int n=aboutScroll+i;
-    line(22+i*14,rows[n],n==2,
-      (n==0 || n==2 || n==6 || n==9 || n==11 || n==14)?ACCENT:FG);
+    line(22+i*14,rows[n],n==3,
+      (n==0 || n==3 || n==7 || n==10 || n==12 || n==15)?ACCENT:FG);
   }
   scrollIndicator(count,7,aboutScroll);
   footer("Arrows scroll Enter/Q QR B back");
@@ -1305,12 +1606,37 @@ static void drawIrRemote() {
 }
 static void drawNetworkMenu() {
   header("NETWORK");
-  const char* options[]={"Network info","DNS lookup","Ping","TCP port scan","LAN scanner","HTTP File Server","HTTP Hotspot"};
-  for(int i=0;i<7;++i)line(20+i*14,options[i],i==netMenuIndex);
-  footer("Up/Down choose Enter B/G0 back");
+  const char* options[]={"Network info","DNS lookup","Ping","TCP port scan",
+                        "LAN scanner","HTTP File Server","HTTP Hotspot",
+                        "Connection Logger"};
+  constexpr int total=8,visible=7;
+  const int first=std::max(0,netMenuIndex-visible+1);
+  if(uiRefreshInPlace)M5Cardputer.Display.fillRect(3,19,237,101,BG);
+  for(int i=0;i<visible && first+i<total;++i)
+    line(21+i*14,options[first+i],first+i==netMenuIndex);
+  scrollIndicator(total,visible,first);
+  footer("Up/Down  Enter select  B/G0 back");
+}
+// Short, stable per-device mDNS name based on the last three bytes of
+// the factory Wi-Fi station MAC. This is practical for local networks;
+// as with any shortened MAC suffix, global uniqueness is not guaranteed.
+static String httpDeviceHostname(){
+  uint8_t mac[6]={};
+  if(esp_read_mac(mac,ESP_MAC_WIFI_STA)!=ESP_OK) return String();
+  if(!(mac[0]|mac[1]|mac[2]|mac[3]|mac[4]|mac[5])) return String();
+  char hostname[21];
+  snprintf(hostname,sizeof(hostname),"m5knife-%02x%02x%02x",
+           mac[3],mac[4],mac[5]);
+  return String(hostname);
 }
 static String httpServerIp(){
   return (httpHotspotActive?WiFi.softAPIP():WiFi.localIP()).toString();
+}
+static String httpPortSuffix(){
+  return httpPort==80?String():":"+String(httpPort);
+}
+static String httpServerUrl(){
+  return "http://"+httpServerIp()+httpPortSuffix();
 }
 static String hotspotQrEscape(String value){
   value.replace("\\","\\\\");
@@ -1325,11 +1651,12 @@ static void drawHttpQr(){
   const String ip=httpServerIp();
   const String qr=join?
     "WIFI:T:WPA;S:"+hotspotQrEscape(hotspotSsid)+";P:"+hotspotQrEscape(hotspotPassword)+";;":
-    "http://"+ip;
+    httpServerUrl();
   d.fillScreen(BG);
   d.fillRect(1,1,132,132,0xFFFF);
   // Use enough QR modules for long custom access-point credentials.
-  const uint8_t version=join?(qr.length()<=50?4:qr.length()<=80?6:8):2;
+  const uint8_t version=join?(qr.length()<=50?4:qr.length()<=80?6:8):
+                            (qr.length()<=22?2:4);
   d.qrcode(qr.c_str(),17,17,100,version);
   d.setTextSize(1);
   d.setTextColor(ACCENT,BG);
@@ -1342,6 +1669,7 @@ static void drawHttpQr(){
   }else{
     d.drawString("http://",140,46);
     d.drawString(ip,140,60);
+    d.drawString("Port: "+String(httpPort),140,75);
   }
   d.setTextColor(MUTED,BG);
   d.drawString("Q/Enter next",140,90);
@@ -1349,32 +1677,47 @@ static void drawHttpQr(){
 }
 static void drawHttpFiles(){
   if(httpQrMode!=0){drawHttpQr();return;}
+  header(httpHotspotActive?"HTTP HOTSPOT":"HTTP FILES");
   if(httpHotspotActive){
-    header("HTTP HOTSPOT");
-    line(22,"WiFi: "+hotspotSsid.substring(0,24),false,ACCENT);
-    line(36,"Key: "+hotspotPassword.substring(0,25));
-    line(50,"URL: http://"+httpServerIp());
-    line(64,"HTTP user: "+httpUsername.substring(0,18));
-    line(78,"HTTP pass: "+httpPassword.substring(0,18));
-    line(92,"Requests: "+String(httpRequests));
-    footer("Q join QR / URL QR  B/G0 stop");
+    line(22,"WiFi: "+hotspotSsid.substring(0,28),false,ACCENT);
+    line(35,"WiFi key: "+hotspotPassword.substring(0,24));
+    line(48,"URL: "+httpServerUrl());
   }else{
-    header("HTTP FILES");
-    line(24,"Server running",false,ACCENT);
-    line(42,"http://"+httpServerIp());
-    line(61,"User: "+httpUsername,false,ACCENT);
-    line(78,"Pass: "+httpPassword,false,ACCENT);
-    line(96,"Requests: "+String(httpRequests));
-    footer("Q QR code  R refresh  B/G0 stop");
+    line(22,httpMdnsActive?"http://"+httpMdnsHostname+".local"+httpPortSuffix():"mDNS unavailable",false,
+         httpMdnsActive?ACCENT:WARN);
+    line(36,"IP: "+httpServerUrl());
   }
+  auto& d=M5Cardputer.Display;
+  d.setTextSize(1);
+  d.setTextColor(ACCENT,BG);
+  d.drawString("ACCESS CODE",9,70);
+  d.setTextColor(MUTED,BG);
+  d.drawRightString("NEW EACH START",232,70);
+  d.drawRoundRect(5,80,230,37,5,MENU_EDGE);
+  // Preserve the six large digits and the entire 6-digit authentication flow.
+  d.setTextColor(0xFFFF,BG);
+  d.setTextSize(4);
+  d.drawCenterString(httpAccessCode,120,84);
+  d.setTextSize(1);
+  footer(httpHotspotActive?"Q join / URL QR  G0 stop":
+                            "Q QR  R refresh  G0 stop");
 }
 static void stopHttpFiles(){
   httpQrMode=0;
+  if(httpFindOpenFolder)httpFindOpenFolder.close();
+  httpFindDirs.clear();httpFindLower="";httpFindNext=0;
+  ++httpFindToken; // Cancel any browser polling from the previous session.
+  if(httpMdnsActive){MDNS.end();httpMdnsActive=false;}
+  httpMdnsHostname="";
+  httpFailedLogins=0;httpFailureWindowAt=0;httpLockedUntil=0;
+  httpAccessCode="";
+  for(auto& session:httpSessions){session.token="";session.lastUsed=0;}
   if(httpRunning){
     if(httpUploadFile){httpUploadFile.close();SD.remove(httpUploadPath.c_str());}
-    httpFiles.stop();
+    if(httpFiles)httpFiles->stop();
     httpRunning=false;
   }
+  if(httpFiles){delete httpFiles;httpFiles=nullptr;}
   if(httpHotspotActive){
     WiFi.softAPdisconnect(true);
     WiFi.mode(WIFI_STA);
@@ -1426,23 +1769,166 @@ static String httpUrlEncode(const String& input){
   }
   return out;
 }
+// PIN-only browser login, with rate limiting and an unpredictable session
+// cookie. No HTTP Basic credentials, username prompt or stored PIN in the
+// browser. This is still plain HTTP: keep the server on trusted LANs only.
+static void httpPrivateHeaders(){
+  httpFiles->sendHeader("Cache-Control","no-store");
+  httpFiles->sendHeader("X-Frame-Options","DENY");
+  httpFiles->sendHeader("X-Content-Type-Options","nosniff");
+  httpFiles->sendHeader("Referrer-Policy","no-referrer");
+}
+static bool httpLoginLocked(){
+  const uint32_t now=millis();
+  if(httpLockedUntil && (int32_t)(httpLockedUntil-now)>0)return true;
+  if(httpLockedUntil){httpLockedUntil=0;httpFailedLogins=0;httpFailureWindowAt=0;}
+  return false;
+}
+static String httpMakeSessionToken(){
+  char token[33];
+  const unsigned long a=(unsigned long)esp_random(), b=(unsigned long)esp_random();
+  const unsigned long c=(unsigned long)esp_random(), d=(unsigned long)esp_random();
+  snprintf(token,sizeof(token),"%08lx%08lx%08lx%08lx",a,b,c,d);
+  return String(token);
+}
+static String httpCookieToken(){
+  // Header collection is explicitly enabled in startHttpFiles().
+  String all=httpFiles->header("Cookie");
+  if(all.length()>1024)return String();
+  size_t from=0;
+  while(from<all.length()){
+    const int end=all.indexOf(';',from);
+    String part=all.substring(from,end<0?all.length():(size_t)end);
+    part.trim();
+    if(part.startsWith("M5K_SESSION=")){
+      String token=part.substring(strlen("M5K_SESSION="));
+      if(token.length()!=32)return String();
+      for(char c:token)if(!isxdigit((unsigned char)c))return String();
+      return token;
+    }
+    if(end<0)break;
+    from=(size_t)end+1;
+  }
+  return String();
+}
+static int httpSessionIndex(){
+  const String token=httpCookieToken();
+  if(token.isEmpty())return -1;
+  const uint32_t now=millis();
+  for(size_t i=0;i<4;++i){
+    HttpSession& session=httpSessions[i];
+    if(session.token.isEmpty())continue;
+    if((uint32_t)(now-session.lastUsed)>HTTP_SESSION_IDLE_MS){
+      session.token="";continue;
+    }
+    if(session.token==token){session.lastUsed=now;return (int)i;}
+  }
+  return -1;
+}
+static void httpLoginPage(bool incorrect=false){
+  httpPrivateHeaders();
+  String page=R"M5HTML(<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>M5Knife - Sign in</title><style>
+:root{color-scheme:dark}*{box-sizing:border-box}
+body{margin:0;min-height:100vh;background:#0a1118;color:#e3ebed;display:grid;
+place-items:center;font:16px system-ui,Arial,sans-serif;padding:16px}
+main{width:min(100%,380px);padding:30px;background:#111e27;border:1px solid #304653;border-radius:12px}
+h1{color:#65e8aa;margin:0 0 9px}p{color:#a2b3bd;line-height:1.5}
+label{display:block;margin:22px 0 6px}input,button{width:100%;border-radius:6px;padding:13px;
+font:inherit}input{background:#0a1118;color:#fff;border:1px solid #55717c;
+font-size:24px;text-align:center;letter-spacing:.20em}button{margin-top:16px;background:#16864f;
+color:white;border:1px solid #29b977;font-weight:bold;cursor:pointer}
+.error{color:#ff8187}</style></head><body><main><h1>M5Knife</h1>
+<p>Enter the six-digit access code displayed on your Cardputer.</p>)M5HTML";
+  if(incorrect)page+="<p class='error' role='alert'>Incorrect code. Please try again.</p>";
+  page+=R"M5HTML(<form method="post" action="/login" autocomplete="off">
+<label for="code">Access code</label>
+<input id="code" name="code" type="password" inputmode="numeric" pattern="[0-9]{6}"
+minlength="6" maxlength="6" autocomplete="off" required autofocus>
+<button type="submit">Unlock file server</button></form>
+</main></body></html>)M5HTML";
+  httpFiles->send(incorrect?401:200,"text/html; charset=utf-8",page);
+}
+static void httpLoginGet(){
+  if(httpSessionIndex()>=0){
+    httpPrivateHeaders();httpFiles->sendHeader("Location","/",true);
+    httpFiles->send(303,"text/plain","");return;
+  }
+  httpLoginPage(false);
+}
+static void httpLoginPost(){
+  httpPrivateHeaders();
+  if(httpLoginLocked()){
+    httpFiles->sendHeader("Retry-After","60");
+    httpFiles->send(429,"text/plain","Too many incorrect codes. Try again in 60 seconds.");
+    return;
+  }
+  const String supplied=httpFiles->arg("code");
+  if(httpCredentialsReady && httpCodeValid(httpAccessCode) &&
+     httpCodeValid(supplied) && supplied==httpAccessCode){
+    httpFailedLogins=0;httpFailureWindowAt=0;
+    const uint32_t now=millis();
+    // Use the first empty/expired slot or replace the least recently used.
+    size_t selected=0;uint32_t oldest=0;
+    for(size_t i=0;i<4;++i){
+      if(httpSessions[i].token.isEmpty() ||
+         (uint32_t)(now-httpSessions[i].lastUsed)>HTTP_SESSION_IDLE_MS){
+        selected=i;break;
+      }
+      const uint32_t age=(uint32_t)(now-httpSessions[i].lastUsed);
+      if(age>=oldest){oldest=age;selected=i;}
+    }
+    httpSessions[selected].token=httpMakeSessionToken();
+    httpSessions[selected].lastUsed=now;
+    httpFiles->sendHeader("Set-Cookie",String(HTTP_COOKIE_NAME)+"="+
+      httpSessions[selected].token+"; Path=/; HttpOnly; SameSite=Strict");
+    httpFiles->sendHeader("Location","/",true);
+    httpFiles->send(303,"text/plain","");
+    return;
+  }
+  const uint32_t now=millis();
+  if(!httpFailureWindowAt || (uint32_t)(now-httpFailureWindowAt)>60000UL){
+    httpFailureWindowAt=now;httpFailedLogins=0;
+  }
+  if(++httpFailedLogins>=6)httpLockedUntil=now+60000UL;
+  if(httpLoginLocked()){
+    httpFiles->sendHeader("Retry-After","60");
+    httpFiles->send(429,"text/plain","Too many incorrect codes. Try again in 60 seconds.");
+  }else httpLoginPage(true);
+}
+static void httpLogout(){
+  // Only the current browser session is invalidated.
+  const int index=httpSessionIndex();
+  if(index>=0){httpSessions[index].token="";httpSessions[index].lastUsed=0;}
+  httpPrivateHeaders();
+  httpFiles->sendHeader("Set-Cookie",String(HTTP_COOKIE_NAME)+
+    "=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
+  httpFiles->sendHeader("Location","/login",true);
+  httpFiles->send(303,"text/plain","");
+}
 static bool httpAuth(){
-  // Do not cache authenticated file-manager pages or let another site frame
-  // them. HTTP still has no transport encryption; use only trusted networks.
-  httpFiles.sendHeader("Cache-Control","no-store");
-  httpFiles.sendHeader("X-Frame-Options","DENY");
-  httpFiles.sendHeader("X-Content-Type-Options","nosniff");
-  if(httpFiles.authenticate(httpUsername.c_str(),httpPassword.c_str()))return true;
-  httpFiles.requestAuthentication();
+  httpPrivateHeaders();
+  if(httpSessionIndex()>=0)return true;
+  const String uri=httpFiles->uri();
+  // Browser navigation opens the code page; API requests fail with 401 so
+  // scripts never accidentally parse a redirected HTML login as JSON.
+  if(uri=="/tree" || uri=="/search-step" || uri=="/history/files" ||
+     uri=="/history/csv"){
+    httpFiles->send(401,"text/plain","Sign in with the six-digit code first");
+  }else if(httpFiles->method()==HTTP_GET){
+    httpFiles->sendHeader("Location","/login",true);
+    httpFiles->send(303,"text/plain","");
+  }else httpFiles->send(401,"text/plain","Sign in with the six-digit code first");
   return false;
 }
 static String httpFolderArg(){
-  String path=httpFiles.hasArg("dir")?httpFiles.arg("dir"):"/";
+  String path=httpFiles->hasArg("dir")?httpFiles->arg("dir"):"/";
   return httpValidPath(path)?path:String("");
 }
 static void httpRedirect(const String& directory){
-  httpFiles.sendHeader("Location","/?dir="+httpUrlEncode(directory),true);
-  httpFiles.send(303,"text/plain","");
+  httpFiles->sendHeader("Location","/?dir="+httpUrlEncode(directory),true);
+  httpFiles->send(303,"text/plain","");
 }
 static String httpJsonQuote(const String& value){
   String out="\"";
@@ -1458,11 +1944,11 @@ static String httpJsonQuote(const String& value){
 static void httpTree(){
   if(!httpAuth())return;
   String dir=httpFolderArg();
-  if(dir.isEmpty()){httpFiles.send(400,"application/json","[]");return;}
+  if(dir.isEmpty()){httpFiles->send(400,"application/json","[]");return;}
   File folder=SD.open(dir.c_str(),FILE_READ);
   if(!folder||!folder.isDirectory()){
     if(folder)folder.close();
-    httpFiles.send(404,"application/json","[]");return;
+    httpFiles->send(404,"application/json","[]");return;
   }
   String result="[";
   File item=folder.openNextFile();
@@ -1471,7 +1957,7 @@ static void httpTree(){
     if(item.isDirectory()){
       String name=String(item.name());
       int slash=name.lastIndexOf('/');if(slash>=0)name=name.substring(slash+1);
-      if(httpValidName(name)){
+      if(httpValidName(name) && httpValidPath(httpChild(dir,name))){
         if(count++)result+=",";
         result+="{\"name\":"+httpJsonQuote(name)+",\"path\":"+httpJsonQuote(httpChild(dir,name))+"}";
       }
@@ -1480,18 +1966,219 @@ static void httpTree(){
   }
   folder.close();
   result+="]";
-  httpFiles.send(200,"application/json; charset=utf-8",result);
+  httpFiles->send(200,"application/json; charset=utf-8",result);
 }
 static const char* httpInlineType(const String& filename);
+// Recursive filename-only search. Each /search-step request examines a single
+// directory, allowing the main loop (including G0) to run between requests.
+// Limits prevent malicious or very large cards exhausting heap/RAM.
+static void httpSearchPage(){
+  if(!httpAuth())return;
+  String q=httpFiles->arg("q");q.trim();
+  if(q.length()<1||q.length()>64){httpFiles->send(400,"text/plain","Enter 1-64 characters");return;}
+  for(unsigned char c:q)if(c<32||c==127){httpFiles->send(400,"text/plain","Invalid search");return;}
+  if(httpFindOpenFolder)httpFindOpenFolder.close();
+  httpFindLower=q;httpFindLower.toLowerCase();
+  httpFindDirs.clear();httpFindDirs.push_back("/");
+  httpFindNext=httpFindEntries=httpFindMatches=0;
+  httpFindTruncated=false;
+  const uint32_t token=++httpFindToken;
+  String html=R"HTML(<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>M5Knife File Search</title>
+<style>:root{color-scheme:dark}body{font:14px system-ui,Arial,sans-serif;background:#0a1118;color:#e3ebed;margin:0;padding:20px}
+a{color:#65e8aa}h1{color:#65e8aa}form{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
+input,button{font:inherit;padding:9px;border-radius:5px;border:1px solid #415765;background:#1a2933;color:#e4eff1}
+input{width:min(100%,280px)}button{cursor:pointer;background:#16864f;border-color:#29b977;color:white}
+#results{margin-top:18px}article{padding:11px;border-bottom:1px solid #293c48;overflow-wrap:anywhere}
+.small{color:#a2b3bd;font-size:12px}</style></head><body><h1>Search SD card</h1>
+<p><a href="/">Back to file manager</a></p><form action="/search" method="get">
+<input id="term" name="q" maxlength="64" minlength="1" required value=")HTML";
+  html+=httpEscape(q);
+  html+=R"HTML("><button>Search</button></form>
+<p id="progress" aria-live="polite">Searching...</p><div id="results"></div>
+<script>
+const token=)HTML";
+  html+=String(token);
+  html+=R"HTML(;
+const progress=document.getElementById('progress'),results=document.getElementById('results');
+async function searchStep(){
+ try{
+  const response=await fetch('/search-step?token='+token,{cache:'no-store'});
+  if(!response.ok)throw Error(response.status===409?'Search replaced; reload the page':'Search failed');
+  const data=await response.json();
+  for(const f of data.files){
+   const article=document.createElement('article'),link=document.createElement('a');
+   link.href='/download?path='+encodeURIComponent(f.path);link.textContent=f.path;
+   const size=document.createElement('span');size.className='small';size.textContent='  ('+f.size+' bytes)';
+   const parent=document.createElement('a');parent.textContent='  Open folder';
+   const slash=f.path.lastIndexOf('/'),directory=slash<=0?'/':f.path.slice(0,slash);
+   parent.href='/?dir='+encodeURIComponent(directory);
+   article.append(link,size,document.createElement('br'),parent);results.append(article);
+  }
+  progress.textContent=data.done?(data.matches+' matches in '+data.scanned+' entries'+
+    (data.limited?' (limit reached; results incomplete)':'')):
+    ('Searching... '+data.scanned+' entries, '+data.matches+' matches');
+  if(!data.done)await searchStep();
+  else if(data.matches===0)results.textContent='No matching filenames found.';
+ }catch(e){progress.textContent=e.message;}
+}
+searchStep();
+</script></body></html>)HTML";
+  httpFiles->send(200,"text/html; charset=utf-8",html);
+}
+static void httpSearchStep(){
+  if(!httpAuth())return;
+  if(!sdReady || usbActive || !httpRunning){
+    if(httpFindOpenFolder)httpFindOpenFolder.close();
+    httpFiles->send(503,"text/plain","SD unavailable; search cancelled");return;
+  }
+  if(!httpFindToken||httpFiles->arg("token")!=String(httpFindToken)||httpFindLower.isEmpty()){
+    httpFiles->send(409,"text/plain","Search replaced or expired");return;
+  }
+  String json="{\"files\":[";
+  unsigned emitted=0;
+  // Keep each request bounded to 128 directory entries, including when a
+  // single directory contains thousands of files.
+  if(!httpFindOpenFolder && httpFindNext<httpFindDirs.size() && !httpFindTruncated){
+    String dir=httpFindDirs[httpFindNext++];
+    httpFindOpenFolder=SD.open(dir.c_str(),FILE_READ);
+    if(httpFindOpenFolder && !httpFindOpenFolder.isDirectory())httpFindOpenFolder.close();
+  }
+  if(httpFindOpenFolder && !httpFindTruncated){
+    // Parent path is kept in the queue until its directory handle closes.
+    const String dir=httpFindDirs[httpFindNext-1];
+    for(int batch=0;batch<128;++batch){
+      File item=httpFindOpenFolder.openNextFile();
+      if(!item){httpFindOpenFolder.close();break;}
+      if(++httpFindEntries>HTTP_FIND_MAX_ENTRIES){
+        httpFindTruncated=true;item.close();break;
+      }
+      String name=String(item.name());const int slash=name.lastIndexOf('/');
+      if(slash>=0)name=name.substring(slash+1);
+      if(httpValidName(name)){
+        const String path=httpChild(dir,name);
+        if(httpValidPath(path)){
+          if(item.isDirectory()){
+            if(httpFindDirs.size()<HTTP_FIND_MAX_DIRS)httpFindDirs.push_back(path);
+            else httpFindTruncated=true;
+          }else{
+            String small=name;small.toLowerCase();
+            if(small.indexOf(httpFindLower)>=0){
+              if(emitted++)json+=",";
+              json+="{\"path\":"+httpJsonQuote(path)+
+                    ",\"size\":"+String((uint32_t)item.size())+"}";
+              if(++httpFindMatches>=HTTP_FIND_MAX_RESULTS)httpFindTruncated=true;
+            }
+          }
+        }
+      }
+      item.close();
+      if(httpFindTruncated)break;
+    }
+    if(httpFindTruncated)httpFindOpenFolder.close();
+  }
+  const bool done=httpFindTruncated||
+    (!httpFindOpenFolder && httpFindNext>=httpFindDirs.size());
+  if(done && httpFindOpenFolder)httpFindOpenFolder.close();
+  json+=String("],\"done\":")+(done?"true":"false")+
+    ",\"limited\":"+(httpFindTruncated?"true":"false")+
+    ",\"scanned\":"+String((uint32_t)httpFindEntries)+
+    ",\"matches\":"+String((uint32_t)httpFindMatches)+"}";
+  httpFiles->send(200,"application/json; charset=utf-8",json);
+}
+// Connection History is read-only and entirely browser-rendered. Serving
+// HTML from flash and streaming individual CSVs avoids large ESP32 RAM use.
+static bool httpHistoryLogName(const String& name){
+  if(name=="CONNECT.CSV")return true;  // old logger recordings
+  if(name.length()<16 || name.length()>90 ||
+     !name.startsWith("CONNECT_") || !name.endsWith(".CSV"))return false;
+  for(size_t i=0;i<name.length();++i){
+    const char c=name[i];
+    if(!((c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='_'||c=='.'))return false;
+  }
+  return true;
+}
+static void httpHistoryPage(){
+  if(!httpAuth())return;
+  httpFiles->send_P(200,PSTR("text/html; charset=utf-8"),CONNECTION_HISTORY_HTML);
+}
+static void httpHistoryFiles(){
+  if(!httpAuth())return;
+  if(!sdReady || usbActive){httpFiles->send(503,"text/plain","SD unavailable");return;}
+  String arg=httpFiles->hasArg("page")?httpFiles->arg("page"):"0";
+  if(arg.isEmpty() || arg.length()>2){httpFiles->send(400,"text/plain","Invalid page");return;}
+  for(char c:arg)if(c<'0'||c>'9'){httpFiles->send(400,"text/plain","Invalid page");return;}
+  const unsigned page=(unsigned)arg.toInt();
+  if(page>79){httpFiles->send(400,"text/plain","Page out of range");return;}
+  const size_t first=page*32, PAGE_SIZE=32;
+  File folder=SD.open("/");
+  if(!folder || !folder.isDirectory()){
+    if(folder)folder.close();
+    httpFiles->send(503,"text/plain","SD root unavailable");return;
+  }
+  String json="{\"names\":[";
+  size_t found=0,saved=0,scanned=0;
+  bool more=false;
+  File item=folder.openNextFile();
+  while(item && scanned++<10000){
+    const bool isDir=item.isDirectory();
+    String name=String(item.name());
+    item.close();
+    const int slash=name.lastIndexOf('/');
+    if(slash>=0)name=name.substring(slash+1);
+    if(!isDir && httpHistoryLogName(name)){
+      if(found>=first){
+        if(saved>=PAGE_SIZE){more=true;break;}
+        if(saved++)json+=",";
+        json+="\""+name+"\"";
+      }
+      ++found;
+    }
+    item=folder.openNextFile();
+  }
+  if(item)item.close();
+  folder.close();
+  json+=more?"] ,\"has_more\":true}":"] ,\"has_more\":false}";
+  httpFiles->send(200,"application/json; charset=utf-8",json);
+}
+static void httpHistoryCsv(){
+  if(!httpAuth())return;
+  if(!sdReady || usbActive){httpFiles->send(503,"text/plain","SD unavailable");return;}
+  const String name=httpFiles->arg("name");
+  if(!httpHistoryLogName(name)){
+    httpFiles->send(400,"text/plain","Invalid connection log name");return;
+  }
+  const String path="/"+name;
+  File f=SD.open(path.c_str(),FILE_READ);
+  if(!f || f.isDirectory()){
+    if(f)f.close();
+    httpFiles->send(404,"text/plain","Log not found");return;
+  }
+  httpFiles->sendHeader("Content-Disposition","attachment; filename=\""+name+"\"");
+  httpFiles->streamFile(f,"text/csv; charset=utf-8");
+  f.close();
+}
+
 static void httpPage(){
   if(!httpAuth())return;
   ++httpRequests;
   String dir=httpFolderArg();
-  if(dir.isEmpty()){httpFiles.send(400,"text/plain","Invalid path");return;}
+  if(dir.isEmpty()){httpFiles->send(400,"text/plain","Invalid path");return;}
+  // 32 rows per page keep HTML memory usage bounded on the ESP32-S3.
+  // Invalid/overlong paths are excluded consistently with other endpoints.
+  static constexpr uint32_t PAGE_SIZE=32;
+  static constexpr uint32_t MAX_PAGE=127;
+  String pageArg=httpFiles->hasArg("page")?httpFiles->arg("page"):"0";
+  if(pageArg.isEmpty()||pageArg.length()>3){httpFiles->send(400,"text/plain","Invalid page");return;}
+  for(char c:pageArg)if(c<'0'||c>'9'){
+    httpFiles->send(400,"text/plain","Invalid page");return;
+  }
+  const uint32_t page=(uint32_t)pageArg.toInt();
+  if(page>MAX_PAGE){httpFiles->send(400,"text/plain","Page out of range");return;}
   File folder=SD.open(dir.c_str(),FILE_READ);
   if(!folder||!folder.isDirectory()){
     if(folder)folder.close();
-    httpFiles.send(404,"text/plain","Directory not found");return;
+    httpFiles->send(404,"text/plain","Directory not found");return;
   }
   String html=R"HTML(<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>M5Knife File Server</title><style>
@@ -1527,6 +2214,12 @@ td.actions input{width:112px}tbody tr:hover{background:#152a32}
   html+=R"HTML(<b>Folders</b><ul class="tree" id="folderTree"><li><div class="node"><button class="toggle" type="button" id="rootToggle" aria-label="Expand root">▸</button><span class="folder">📁</span><a href="/?dir=%2F" id="rootLink">SD card /</a></div><ul id="rootChildren" hidden></ul></li></ul>
 <p class="muted tiny">Click a triangle to expand a branch; click a name to open it.</p></aside><main>)HTML";
   html+="<div class='card path'>▱ SD card "+httpEscape(dir)+"</div>";
+  html+="<div class='toolbar'><form action='/search' method='get'>"
+        "<input name='q' placeholder='Search filenames on SD' maxlength='64' "
+        "minlength='1' required style='max-width:250px;width:210px'>"
+        "<button class='primary'>Search</button></form>"
+        "<a class='btn' href='/history'>Connection History</a>"
+        "<form method='post' action='/logout'><button>Log out</button></form></div>";
   html+="<div class='toolbar'><form action='/upload?dir="+httpUrlEncode(dir)+
     "' method='post' enctype='multipart/form-data'><input type='file' name='file' required><button class='primary'>↑ Upload</button></form>";
   html+="<form action='/mkdir' method='post'><input type='hidden' name='dir' value='"+httpEscape(dir)+
@@ -1538,13 +2231,18 @@ td.actions input{width:112px}tbody tr:hover{background:#152a32}
   }
   html+="<div class='card'><table><thead><tr><th>Name</th><th>Size</th><th>Actions</th></tr></thead><tbody>";
   File item=folder.openNextFile();
-  int count=0;
-  while(item && count<256){
+  uint32_t validSeen=0, count=0;
+  bool hasMore=false;
+  const uint32_t firstRow=page*PAGE_SIZE;
+  while(item){
     String name=String(item.name());int slash=name.lastIndexOf('/');
     if(slash>=0)name=name.substring(slash+1);
-    if(httpValidName(name)){
+    String path=httpChild(dir,name);
+    if(httpValidName(name) && httpValidPath(path)){
+      if(validSeen++<firstRow){item.close();item=folder.openNextFile();continue;}
+      if(count>=PAGE_SIZE){hasMore=true;item.close();break;}
       ++count;
-      String path=httpChild(dir,name),url=httpUrlEncode(path);
+      String url=httpUrlEncode(path);
       html+="<tr><td class='filename'>";
       if(item.isDirectory())html+="📁 <a class='file' href='/?dir="+url+"'>"+httpEscape(name)+"</a>";
       else {
@@ -1565,7 +2263,14 @@ td.actions input{width:112px}tbody tr:hover{background:#152a32}
     item.close();item=folder.openNextFile();
   }
   folder.close();
-  html+="</tbody></table></div><p class='muted tiny'>"+String(count)+" items • Full file management available while server is running</p></main></div>";
+  html+="</tbody></table></div><div class='toolbar' style='margin-top:12px'>";
+  if(page>0)html+="<a class='btn' href='/?dir="+httpUrlEncode(dir)+
+                   "&page="+String(page-1)+"'>Previous</a>";
+  html+="<span class='muted' style='padding:9px'>Page "+String(page+1)+"</span>";
+  if(hasMore && page<MAX_PAGE)html+="<a class='btn' href='/?dir="+httpUrlEncode(dir)+
+                 "&page="+String(page+1)+"'>Next</a>";
+  html+="</div><p class='muted tiny'>"+String(count)+
+        " items on this page; 32 per page</p></main></div>";
   html+=R"HTML(<script>
 const selected=new URLSearchParams(location.search).get('dir')||'/';
 const root=document.getElementById('rootChildren');
@@ -1610,7 +2315,7 @@ async function expand(path,ul,button){
  }
 })();
 </script></body></html>)HTML";
-  httpFiles.send(200,"text/html; charset=utf-8",html);
+  httpFiles->send(200,"text/html; charset=utf-8",html);
 }
 static const char* httpInlineType(const String& filename){
   String ext=filename.substring(filename.lastIndexOf('.')+1);
@@ -1637,55 +2342,61 @@ static const char* httpInlineType(const String& filename){
 }
 static void httpDownload(){
   if(!httpAuth())return;
-  String path=httpFiles.arg("path");
-  if(!httpValidPath(path)||path=="/"){httpFiles.send(400,"text/plain","Invalid path");return;}
+  String path=httpFiles->arg("path");
+  if(!httpValidPath(path)||path=="/"){httpFiles->send(400,"text/plain","Invalid path");return;}
   File f=SD.open(path.c_str(),FILE_READ);
-  if(!f||f.isDirectory()){if(f)f.close();httpFiles.send(404,"text/plain","File not found");return;}
+  if(!f||f.isDirectory()){if(f)f.close();httpFiles->send(404,"text/plain","File not found");return;}
   String name=path.substring(path.lastIndexOf('/')+1);
   name.replace("\"","_");
   const char* mime=httpInlineType(name);
-  const bool inlineView=httpFiles.arg("view")=="1" && mime;
-  httpFiles.sendHeader("Content-Disposition",
+  const bool inlineView=httpFiles->arg("view")=="1" && mime;
+  httpFiles->sendHeader("Content-Disposition",
     String(inlineView?"inline":"attachment")+"; filename=\""+name+"\"");
-  httpFiles.streamFile(f,inlineView?mime:"application/octet-stream");
+  httpFiles->streamFile(f,inlineView?mime:"application/octet-stream");
   f.close();
 }
 static void httpMkdir(){
   if(!httpAuth())return;
-  String dir=httpFolderArg(),name=httpFiles.arg("name");
-  if(dir.isEmpty()||!httpValidName(name)){httpFiles.send(400,"text/plain","Invalid folder");return;}
+  String dir=httpFolderArg(),name=httpFiles->arg("name");
+  if(dir.isEmpty()||!httpValidName(name)){httpFiles->send(400,"text/plain","Invalid folder");return;}
   String path=httpChild(dir,name);
-  if(SD.exists(path.c_str())||!SD.mkdir(path.c_str())){httpFiles.send(409,"text/plain","Cannot create folder");return;}
+  if(!httpValidPath(path)){
+    httpFiles->send(400,"text/plain","Destination path too long or invalid");return;
+  }
+  if(SD.exists(path.c_str())||!SD.mkdir(path.c_str())){httpFiles->send(409,"text/plain","Cannot create folder");return;}
   httpRedirect(dir);
 }
 static void httpRename(){
   if(!httpAuth())return;
-  String oldPath=httpFiles.arg("path"),name=httpFiles.arg("name");
+  String oldPath=httpFiles->arg("path"),name=httpFiles->arg("name");
   if(!httpValidPath(oldPath)||oldPath=="/"||!httpValidName(name)){
-    httpFiles.send(400,"text/plain","Invalid rename");return;
+    httpFiles->send(400,"text/plain","Invalid rename");return;
   }
   int last=oldPath.lastIndexOf('/');
   String parent=last<=0?"/":oldPath.substring(0,last);
   String dest=httpChild(parent,name);
+  if(!httpValidPath(dest)){
+    httpFiles->send(400,"text/plain","Destination path too long or invalid");return;
+  }
   if(!SD.exists(oldPath.c_str())||SD.exists(dest.c_str())||
-     !SD.rename(oldPath.c_str(),dest.c_str())){httpFiles.send(409,"text/plain","Rename failed");return;}
+     !SD.rename(oldPath.c_str(),dest.c_str())){httpFiles->send(409,"text/plain","Rename failed");return;}
   httpRedirect(parent);
 }
 static void httpDelete(){
   if(!httpAuth())return;
-  String path=httpFiles.arg("path");
-  if(!httpValidPath(path)||path=="/"){httpFiles.send(400,"text/plain","Invalid path");return;}
+  String path=httpFiles->arg("path");
+  if(!httpValidPath(path)||path=="/"){httpFiles->send(400,"text/plain","Invalid path");return;}
   File f=SD.open(path.c_str(),FILE_READ);
-  if(!f){httpFiles.send(404,"text/plain","Not found");return;}
+  if(!f){httpFiles->send(404,"text/plain","Not found");return;}
   bool directory=f.isDirectory();f.close();
   bool ok=directory?SD.rmdir(path.c_str()):SD.remove(path.c_str());
-  if(!ok){httpFiles.send(409,"text/plain","Delete failed (folder must be empty)");return;}
+  if(!ok){httpFiles->send(409,"text/plain","Delete failed (folder must be empty)");return;}
   int last=path.lastIndexOf('/');
   httpRedirect(last<=0?"/":path.substring(0,last));
 }
 static void httpUploadData(){
-  if(!httpFiles.authenticate(httpUsername.c_str(),httpPassword.c_str())){httpUploadFailed=true;return;}
-  HTTPUpload& upload=httpFiles.upload();
+  if(httpSessionIndex()<0){httpUploadFailed=true;return;}
+  HTTPUpload& upload=httpFiles->upload();
   if(upload.status==UPLOAD_FILE_START){
     httpUploadPath="";
     httpUploadFailed=true;
@@ -1694,6 +2405,7 @@ static void httpUploadData(){
     // Reject directory separators rather than trusting multipart filenames.
     if(dir.isEmpty()||!httpValidName(name))return;
     String path=httpChild(dir,name);
+    if(!httpValidPath(path))return; // Validate the complete destination.
     if(SD.exists(path.c_str()))return; // No silent overwrites.
     httpUploadPath=path;
     httpUploadFile=SD.open(path.c_str(),FILE_WRITE);
@@ -1712,15 +2424,24 @@ static void httpUploadData(){
 }
 static void httpUploadDone(){
   if(!httpAuth())return;
-  if(httpUploadFailed){httpFiles.send(409,"text/plain","Upload failed or file exists");return;}
+  if(httpUploadFailed){httpFiles->send(409,"text/plain","Upload failed or file exists");return;}
   String dir=httpFolderArg();httpRedirect(dir.length()?dir:"/");
 }
 static void startHttpFiles(bool forceHotspot){
+  if(httpRunning){showMessage("HTTP server already running",Screen::Network);return;}
+  if(forceHotspot && connLoggerGuardActive){
+    showMessage("Stop Connection Logger\nbefore HTTP hotspot",Screen::Network);
+    return;
+  }
   // Never expose legacy or unpersisted HTTP credentials to the network.
   if(!httpCredentialsReady){
     showMessage("HTTP locked: "+httpLockReason,Screen::Network);return;
   }
   if(usbActive || (!sdReady && !mountSd())){showMessage("SD unavailable",Screen::Network);return;}
+  // WebServer's listen port is fixed at construction, so allocate a fresh
+  // instance for each start, before altering Wi-Fi or advertising mDNS.
+  httpFiles=new (std::nothrow) WebServer(httpPort);
+  if(!httpFiles){showMessage("HTTP server memory error",Screen::Network);return;}
   // Keep the existing router-connected mode. Otherwise create a private Wi-Fi
   // access point for direct phone/computer access to the HTTP file manager.
   if(forceHotspot || WiFi.status()!=WL_CONNECTED){
@@ -1729,25 +2450,49 @@ static void startHttpFiles(bool forceHotspot){
     if(!WiFi.softAP(hotspotSsid.c_str(),hotspotPassword.c_str())){
       WiFi.mode(WIFI_STA);
       autoConnectWifi();
+      delete httpFiles;httpFiles=nullptr;
       showMessage("Hotspot start failed",Screen::Network);
       return;
     }
     httpHotspotActive=true;
   }else httpHotspotActive=false;
-  // Device-specific credentials were verified and persisted at startup.
-  httpRequests=0;httpUploadFailed=false;httpUploadPath="";
-  if(!httpRoutesRegistered){
-  httpFiles.on("/",HTTP_GET,httpPage);
-  httpFiles.on("/tree",HTTP_GET,httpTree);
-  httpFiles.on("/download",HTTP_GET,httpDownload);
-  httpFiles.on("/mkdir",HTTP_POST,httpMkdir);
-  httpFiles.on("/rename",HTTP_POST,httpRename);
-  httpFiles.on("/delete",HTTP_POST,httpDelete);
-  httpFiles.on("/upload",HTTP_POST,httpUploadDone,httpUploadData);
-  httpFiles.onNotFound([](){httpFiles.send(404,"text/plain","Not found");});
-  httpRoutesRegistered=true;
+  // Every server launch gets a new six-digit code, different from the
+  // previous launch even if the device rebooted in between.
+  if(!httpNewSessionCode()){
+    if(httpHotspotActive){WiFi.softAPdisconnect(true);WiFi.mode(WIFI_STA);
+       httpHotspotActive=false;autoConnectWifi();}
+    delete httpFiles;httpFiles=nullptr;
+    showMessage("HTTP code generation failed",Screen::Network);return;
   }
-  httpFiles.begin();
+  // New PIN-only browser sessions are allocated on successful login.
+  for(auto& session:httpSessions){session.token="";session.lastUsed=0;}
+  httpMdnsHostname=httpDeviceHostname();
+  httpMdnsActive=httpMdnsHostname.length()>0 && MDNS.begin(httpMdnsHostname.c_str());
+  if(httpMdnsActive)MDNS.addService("http","tcp",httpPort);
+  if(httpFindOpenFolder)httpFindOpenFolder.close();
+  httpFindDirs.clear();httpFindLower="";httpFindNext=0;++httpFindToken;
+  httpRequests=0;httpUploadFailed=false;httpUploadPath="";
+  httpFailedLogins=0;httpFailureWindowAt=0;httpLockedUntil=0;
+  // ESP32 WebServer must explicitly collect the Cookie request header.
+  const char* sessionHeaders[]={"Cookie"};
+  httpFiles->collectHeaders(sessionHeaders,1);
+  httpFiles->on("/login",HTTP_GET,httpLoginGet);
+  httpFiles->on("/login",HTTP_POST,httpLoginPost);
+  httpFiles->on("/logout",HTTP_POST,httpLogout);
+  httpFiles->on("/",HTTP_GET,httpPage);
+  httpFiles->on("/tree",HTTP_GET,httpTree);
+  httpFiles->on("/search",HTTP_GET,httpSearchPage);
+  httpFiles->on("/history",HTTP_GET,httpHistoryPage);
+  httpFiles->on("/history/files",HTTP_GET,httpHistoryFiles);
+  httpFiles->on("/history/csv",HTTP_GET,httpHistoryCsv);
+  httpFiles->on("/search-step",HTTP_GET,httpSearchStep);
+  httpFiles->on("/download",HTTP_GET,httpDownload);
+  httpFiles->on("/mkdir",HTTP_POST,httpMkdir);
+  httpFiles->on("/rename",HTTP_POST,httpRename);
+  httpFiles->on("/delete",HTTP_POST,httpDelete);
+  httpFiles->on("/upload",HTTP_POST,httpUploadDone,httpUploadData);
+  httpFiles->onNotFound([](){httpFiles->send(404,"text/plain","Not found");});
+  httpFiles->begin();
   httpRunning=true;
   httpQrMode=0;
   screen=Screen::HttpFiles;draw();
@@ -1973,11 +2718,101 @@ static void drawDisk() {
   header("FILES / DISK");
   line(29, "SD card operations", false, ACCENT);
   line(51, "Card details", diskIndex==0);
-  line(66, "Format SD card", diskIndex==1);
+  line(66, "Format SD card (FAT32)", diskIndex==1);
   footer("Up/Down  Enter  G0 home");
 }
+static void drawFormatWarn(){
+  header("FORMAT SD - WARNING");
+  line(27,"ERASE ALL FILES ON SD?",false,WARN);
+  line(44,"This cannot be undone.",false,WARN);
+  line(62,"FAT32 / 512MB to 128GB",false,MUTED);
+  line(81,sdReady?String((uint32_t)(SD.cardSize()/1048576ULL))+" MiB card":"NO SD CARD",false,sdReady?FG:WARN);
+  footer("Y continue   N/B cancel");
+}
+static void drawFormatConfirm(){
+  header("CONFIRM SD FORMAT");
+  line(25,"FINAL CONFIRMATION",false,WARN);
+  line(42,"Type FORMAT then Enter",false,FG);
+  line(65,sdFormatText+String("_"),false,ACCENT);
+  line(85,"All existing data lost",false,WARN);
+  footer("Enter erase   Esc cancel");
+}
+// Called only after two confirmations, never from USB MSC or HTTP handlers.
+// Filesystem writes are deliberately blocked during raw FAT32 formatting.
+static bool sdFormatWrite(void*,uint32_t lba,uint8_t* data){
+  return SD.writeRAW(data,lba);
+}
+static void sdFormatProgress(void*,uint32_t written,uint32_t total){
+  if(!total)return;
+  auto& d=M5Cardputer.Display;
+  const uint32_t pct=(uint32_t)(100ULL*written/total);
+  d.fillRect(3,64,234,26,BG);
+  line(69,String("Writing FAT32: ")+pct+"%",false,ACCENT);
+  delay(1); // Feed idle/WDT while formatting large FAT tables.
+}
+static bool sdVerifyFat32(const M5Fat32::Layout& l){
+  uint8_t buf[512];
+  if(!SD.readRAW(buf,0) || buf[510]!=0x55 || buf[511]!=0xAA ||
+     buf[450]!=0x0C || M5Fat32::get32(buf,454)!=l.start ||
+     M5Fat32::get32(buf,458)!=l.partitionSectors)return false;
+  if(!SD.readRAW(buf,l.start) || buf[510]!=0x55 || buf[511]!=0xAA ||
+     buf[13]!=l.sectorsPerCluster ||
+     M5Fat32::get32(buf,36)!=l.fatSectors)return false;
+  if(!SD.readRAW(buf,l.start+1) ||
+     M5Fat32::get32(buf,0)!=0x41615252UL ||
+     M5Fat32::get32(buf,484)!=0x61417272UL)return false;
+  for(unsigned n=0;n<2;++n){
+    if(!SD.readRAW(buf,l.start+M5Fat32::RESERVED+n*l.fatSectors) ||
+       M5Fat32::get32(buf,0)!=0x0FFFFFF8UL ||
+       M5Fat32::get32(buf,8)!=0x0FFFFFFFUL)return false;
+  }
+  return true;
+}
+static void formatSdCard(){
+  sdFormatText="";
+  if(!sdReady || usbActive || usbWriting || usbPhysicallyAttached || httpRunning || connLoggerGuardActive){
+    showMessage("SD busy or unavailable.\nStop USB/HTTP/logger first.",Screen::Disk);
+    return;
+  }
+  if(batteryIsLow()){
+    showMessage("Battery low: charge before\nformatting the SD card.",Screen::Disk);
+    return;
+  }
+  const uint64_t sectorCount=(uint64_t)SD.numSectors();
+  M5Fat32::Layout layout{};
+  if(SD.sectorSize()!=512 || sectorCount>0xFFFFFFFFULL ||
+     !M5Fat32::plan((uint32_t)sectorCount,layout)){
+    showMessage("Card unsupported.\nFAT32 needs 512-byte sectors,\n512 MiB to 128 GiB.",Screen::Disk);
+    return;
+  }
+  if(httpFindOpenFolder)httpFindOpenFolder.close();
+  httpFindDirs.clear();++httpFindToken;
+  entries.clear();cwd="/";selected=scrollPos=0;
+  // The native USB transport is idle and never presents media outside USB.
+  msc.mediaPresent(false);
+  header("FORMATTING SD");
+  line(25,"DO NOT REMOVE THE CARD",false,WARN);
+  line(43,"Do not switch off power",false,WARN);
+  footer("Do not interrupt formatting");
+  const bool written=M5Fat32::format(layout,esp_random(),
+                              sdFormatWrite,sdFormatProgress,nullptr);
+  const bool verified=written && sdVerifyFat32(layout);
+  // SD.end closes the previous FAT filesystem state before trying the new one.
+  SD.end();sdReady=false;
+  if(!verified){
+    showMessage("SD FORMAT FAILED.\nCard may need formatting\non a PC. Do not use it.",Screen::Disk);
+    return;
+  }
+  if(!mountSd()){
+    showMessage("Format written, but FAT32\nmount failed. Reformat on\na PC before using card.",Screen::Disk);
+    return;
+  }
+  sdCheckAt=millis()+SD_CHECK_INTERVAL;
+  diskIndex=0;
+  showMessage("SD formatted FAT32.\nAll previous files erased.\nCard mounted OK.",Screen::Disk);
+}
 static void drawUsb() {
-  header("USB TEST");
+  header("USB STORAGE");
   if (!usbActive) {
     line(28,"SD media not active",false,WARN);
     footer("G0 main menu");
@@ -1989,14 +2824,19 @@ static void drawUsb() {
   slowR=mscSlowReads;slowW=mscSlowWrites;
   maxR=mscMaxReadMs;maxW=mscMaxWriteMs;
   portEXIT_CRITICAL(&mscStatsMux);
-  line(22,String("USB: ")+(usbPhysicallyAttached?"ATTACHED":"DETACHED"),false,ACCENT);
+  // tud_mounted() is true only after a USB host configures the device.
+  // tud_connect() merely turns on the device-side pull-up and is not
+  // evidence of a physical connection.
+  const bool hostMounted=tud_mounted();
+  usbLastHostMounted=hostMounted;
+  line(22,hostMounted?"USB: HOST CONNECTED":"USB: WAITING FOR HOST",false,ACCENT);
   line(36,String("Reads: ")+String(reads)+"  Writes: "+String(writes));
   line(50,String("Errors: ")+String(errors),false,errors?WARN:FG);
   line(64,String("Slow R/W: ")+String(slowR)+"/"+String(slowW));
   line(78,String("Max R: ")+String(maxR)+"ms");
   line(92,String("Max W: ")+String(maxW)+"ms");
-  line(106,usbStopNotice?"USB busy; retry G0":usbEjected?"Ejected":"Eject before G0",false,WARN);
-  footer(usbStopNotice?"Wait for writes  G0 retry":"R refresh   G0 after eject");
+  line(106,usbStopNotice?"USB busy; retry G0":usbEjected?"Ejected":hostMounted?"Eject before G0":"No host - G0 exits",false,hostMounted?WARN:MUTED);
+  footer(usbStopNotice?"Wait for writes  G0 retry":(hostMounted&&!usbEjected)?"R refresh   G0 after eject":"R refresh   G0 menu");
 }
 static void draw();
 // Detach first, then wait for USB callbacks AND a quiet interval before
@@ -2028,6 +2868,7 @@ static bool stopUsb() {
   msc.mediaPresent(false);
   usbActive=false;
   usbEjected=false;
+  usbLastHostMounted=false;
   usbStopNotice=false;
   SD.end();
   sdReady=false;
@@ -2035,6 +2876,10 @@ static bool stopUsb() {
   return true;
 }
 static void startUsb() {
+  if(connLoggerGuardActive){
+    showMessage("Stop Connection Logger\nbefore USB storage",Screen::Home);
+    return;
+  }
   if (!mountSd()) {screen=Screen::Usb;draw();return;}
   if (SD.sectorSize()!=512 || SD.numSectors()==0) {screen=Screen::Usb;draw();return;}
   if (!usbConfigured || !usbStarted) {screen=Screen::Usb;draw();return;}
@@ -2051,6 +2896,7 @@ static void startUsb() {
   // Advertise ready media BEFORE the host can enumerate the drive.
   msc.mediaPresent(true);
   usbActive=true;
+  usbLastHostMounted=false;
   tud_connect();
   usbPhysicallyAttached=true;
   screen=Screen::Usb;draw();
@@ -2167,6 +3013,11 @@ static void drawEditorSearch(){
   header("FIND TEXT");line(30,"Find:",false,ACCENT);line(55,textFind);
   footer("Enter search  Esc cancel");
 }
+#include "ble_keyboard.h"
+#include "ble_explorer.h"
+#include "wifi_analyzer.h"
+#include "connection_logger.h"
+
 static void draw() {
   switch(screen) {
     case Screen::Home: drawHome(); break;
@@ -2175,17 +3026,37 @@ static void draw() {
     case Screen::EditorSearch: drawEditorSearch(); break;
     case Screen::EditorExit: drawEditorExit(); break;
     case Screen::Disk: drawDisk(); break;
+    case Screen::FormatWarn: drawFormatWarn(); break;
+    case Screen::FormatConfirm: drawFormatConfirm(); break;
     case Screen::Usb: drawUsb(); break;
     case Screen::Input: drawInput(); break;
     case Screen::Confirm: drawConfirm(); break;
     case Screen::Message: drawMessage(); break;
     case Screen::Wifi: drawScan(true); break;
+    case Screen::WifiAnalyzer: drawWifiAnalyzer(); break;
+    case Screen::WifiAp: drawWifiAnalyzerAp(); break;
+    case Screen::WifiChannels: drawWifiAnalyzerChannels(); break;
+    case Screen::WifiSignal: drawWifiAnalyzerSignal(); break;
     case Screen::Network: drawNetworkMenu(); break;
+    case Screen::ConnectionLogger: connLogDraw(); break;
     case Screen::HttpFiles: drawHttpFiles(); break;
     case Screen::NetInfo: drawNetworkInfo(); break;
     case Screen::NetInput: drawNetworkInput(); break;
     case Screen::NetResult: drawNetworkResult(); break;
     case Screen::Bluetooth: drawScan(false); break;
+    case Screen::BluetoothMenu:
+      drawBluetoothMenu();
+      if(bleExploreRecoveryNeeded){
+        line(88,"GATT timeout - R to restart",false,WARN);
+        footer("R restart firmware   G0 home");
+      }
+      break;
+    case Screen::BluetoothKeyboard: drawBluetoothKeyboard(); break;
+    case Screen::BleDetails: drawBleDetails(); break;
+    case Screen::BleConnecting: drawBleConnecting(); break;
+    case Screen::BleServices: drawBleServices(); break;
+    case Screen::BleChars: drawBleCharacteristics(); break;
+    case Screen::BleChar: drawBleCharacteristic(); break;
     case Screen::Infrared: drawIrMenu(); break;
     case Screen::IrManual: drawIrManual(); break;
     case Screen::IrEdit: drawIrEdit(); break;
@@ -2195,9 +3066,11 @@ static void draw() {
     case Screen::About: drawAbout(); break;
     case Screen::AboutQr: drawAboutQr(); break;
     case Screen::Settings: drawSettings(); break;
+    case Screen::HttpPortEdit: drawHttpPortEdit(); break;
     case Screen::WifiPassword: drawWifiPassword(); break;
     case Screen::WifiConnecting: drawWifiConnecting(); break;
   }
+  drawBatteryAlertOverlay();
 }
 // Repaint navigation rows and highlights without blanking header/footer.
 // Full draws are still used on screen changes and after operations.
@@ -2206,7 +3079,7 @@ static void redrawNavigation(){
   draw();
   uiRefreshInPlace=false;
 }
-static void goHome() { if(httpRunning)stopHttpFiles(); if(screen==Screen::WifiConnecting) WiFi.disconnect(false,false); wifiPassword=""; screen=Screen::Home; action=Action::None; draw(); }
+static void goHome() { wifiAnalyzerLeave(); bleExplorerCancelGatt(); if(btKeyboardActive)stopBluetoothKeyboard(); if(httpRunning)stopHttpFiles(); if(screen==Screen::WifiConnecting) wifiPauseAutomaticConnection(); wifiPassword=""; screen=Screen::Home; action=Action::None; draw(); }
 static void finishEditorExit(bool discard){
   textEdit=false;
   textDirty=false;
@@ -2299,7 +3172,7 @@ static void handleKeys(const Keys& k) {
         case 3:
           screen=Screen::Network;netMenuIndex=0;draw();
           break;
-        case 4: scanBluetooth(); break;
+        case 4: screen=Screen::BluetoothMenu;bluetoothMenuIndex=0;draw();break;
         case 5:
           screen = Screen::Infrared;
           draw();
@@ -2314,6 +3187,78 @@ static void handleKeys(const Keys& k) {
       }
       return;
     }
+  } else if(screen==Screen::BluetoothMenu){
+    if(bleExploreRecoveryNeeded && typed(k,'r')){ESP.restart();return;}
+    if(escape||backspace||typed(k,'b')){goHome();return;}
+    if(up && bluetoothMenuIndex>0)--bluetoothMenuIndex;
+    if(down && bluetoothMenuIndex<1)++bluetoothMenuIndex;
+    if(k.enter){
+      // Do not use the BLE radio while the background GATT worker is active.
+      if(bleExploreTaskActive.load()){
+        showMessage(bleExploreRecoveryNeeded?
+          "GATT timeout. Press R in Bluetooth menu to restart firmware":
+          "GATT discovery finishing",Screen::BluetoothMenu);return;
+      }
+      if(bluetoothMenuIndex==0)scanBluetooth();
+      else startBluetoothKeyboard();
+      return;
+    }
+    redrawNavigation();return;
+  } else if(screen==Screen::BleDetails){
+    if(bleExploreRecoveryNeeded && typed(k,'r')){ESP.restart();return;}
+    if(escape||backspace||typed(k,'b')){screen=Screen::Bluetooth;draw();return;}
+    if(up && bleExploreDetailScroll>0)--bleExploreDetailScroll;
+    if(down){
+      const int total=(int)bleExplorerAdvertLines().size()+(!bleExploreNotice.isEmpty()?1:0);
+      if(bleExploreDetailScroll<std::max(0,total-7))++bleExploreDetailScroll;
+    }
+    if(k.enter){
+      if(bleExploreTaskActive.load()){
+        bleExploreNotice="Discovery still running";draw();return;
+      }
+      bleExplorerStartGatt();return;
+    }
+    redrawNavigation();return;
+  } else if(screen==Screen::BleConnecting){
+    if(bleExploreRecoveryNeeded && typed(k,'r')){ESP.restart();return;}
+    if(escape||backspace||typed(k,'b')){
+      bleExplorerCancelGatt();bleExploreNotice="Cancelling discovery...";
+      screen=Screen::BleDetails;draw();return;
+    }
+    return;
+  } else if(screen==Screen::BleServices){
+    if(escape||backspace||typed(k,'b')){screen=Screen::BleDetails;draw();return;}
+    if(up && bleExploreServiceSelected>0)--bleExploreServiceSelected;
+    if(down && bleExploreServiceSelected+1<bleExploreServices.size())++bleExploreServiceSelected;
+    if(bleExploreServiceSelected<(size_t)bleExploreServiceScroll)
+      bleExploreServiceScroll=(int)bleExploreServiceSelected;
+    if(bleExploreServiceSelected>=(size_t)(bleExploreServiceScroll+6))
+      bleExploreServiceScroll=(int)bleExploreServiceSelected-5;
+    if(k.enter && bleExploreServiceSelected<bleExploreServices.size()){
+      bleExploreCharSelected=0;bleExploreCharScroll=0;
+      screen=Screen::BleChars;draw();return;
+    }
+    redrawNavigation();return;
+  } else if(screen==Screen::BleChars){
+    if(escape||backspace||typed(k,'b')){screen=Screen::BleServices;draw();return;}
+    if(bleExploreServiceSelected>=bleExploreServices.size())return;
+    const auto& chars=bleExploreServices[bleExploreServiceSelected].chars;
+    if(up && bleExploreCharSelected>0)--bleExploreCharSelected;
+    if(down && bleExploreCharSelected+1<chars.size())++bleExploreCharSelected;
+    if(bleExploreCharSelected<(size_t)bleExploreCharScroll)
+      bleExploreCharScroll=(int)bleExploreCharSelected;
+    if(bleExploreCharSelected>=(size_t)(bleExploreCharScroll+6))
+      bleExploreCharScroll=(int)bleExploreCharSelected-5;
+    if(k.enter && bleExploreCharSelected<chars.size()){
+      screen=Screen::BleChar;draw();return;
+    }
+    redrawNavigation();return;
+  } else if(screen==Screen::BleChar){
+    if(escape||backspace||typed(k,'b')||k.enter){screen=Screen::BleChars;draw();}
+    return;
+  } else if(screen==Screen::BluetoothKeyboard){
+    // HID mode consumes keys directly in loop; only G0 is local.
+    return;
   } else if(screen==Screen::EditorExit) {
     // A second G0 press must NOT bypass the unsaved-changes choice.
     if(typed(k,'b') || escape || backspace || k.enter){
@@ -2329,17 +3274,37 @@ static void handleKeys(const Keys& k) {
   } else if(screen==Screen::Settings) {
     if(escape||backspace||typed(k,'b')){goHome();return;}
     if(up && settingsIndex>0)--settingsIndex;
-    if(down && settingsIndex<8)++settingsIndex;
+    if(down && settingsIndex<9)++settingsIndex;
     if(left)settingsActivate(-1);
     else if(right || k.enter)settingsActivate(1);
     else if(up||down)redrawNavigation();
     else drawSettings();
     return;
+  } else if(screen==Screen::HttpPortEdit) {
+    if(escape){screen=Screen::Settings;draw();return;}
+    if(k.enter){
+      if(!configNumber(httpPortInput,1,65535)){
+        showMessage("Port must be 1-65535",Screen::HttpPortEdit);return;
+      }
+      const uint16_t selectedPort=(uint16_t)httpPortInput.toInt();
+      if(selectedPort!=httpPort &&
+         !configApply(configWithValue(activeConfig,"HTTPD","PORT",String(selectedPort)))){
+        showMessage("Port save failed: "+configError,Screen::HttpPortEdit);return;
+      }
+      httpPort=selectedPort;
+      screen=Screen::Settings;
+      showMessage("HTTP port saved: "+String(httpPort),Screen::Settings);
+      return;
+    }
+    if(k.del){if(httpPortInput.length())httpPortInput.remove(httpPortInput.length()-1);}
+    else if(!k.fn)for(char c:k.word)
+      if(c>='0'&&c<='9'&&httpPortInput.length()<5)httpPortInput+=c;
+    draw();return;
   } else if(screen==Screen::About) {
     if(escape||backspace||typed(k,'b')){goHome();return;}
     if(typed(k,'q')||k.enter){screen=Screen::AboutQr;draw();return;}
     if(up && aboutScroll>0)--aboutScroll;
-    if(down && aboutScroll<14)++aboutScroll;
+    if(down && aboutScroll<15)++aboutScroll;
     redrawNavigation();return;
   } else if(screen==Screen::AboutQr) {
     if(escape||backspace||typed(k,'b')||typed(k,'q')||k.enter){
@@ -2349,9 +3314,10 @@ static void handleKeys(const Keys& k) {
   } else if(screen==Screen::Network) {
     if(escape||backspace||typed(k,'b')){goHome();return;}
     if(up && netMenuIndex>0)--netMenuIndex;
-    if(down && netMenuIndex<6)++netMenuIndex;
+    if(down && netMenuIndex<7)++netMenuIndex;
     if(k.enter){
       if(netMenuIndex==0){screen=Screen::NetInfo;draw();return;}
+      if(netMenuIndex==7){screen=Screen::ConnectionLogger;draw();return;}
       if(netMenuIndex==5||netMenuIndex==6){startHttpFiles(netMenuIndex==6);return;}
       if(WiFi.status()!=WL_CONNECTED){
         showMessage("Connect to WiFi first",Screen::Network);return;
@@ -2369,6 +3335,17 @@ static void handleKeys(const Keys& k) {
 
       screen=Screen::NetInput;draw();return;
     }
+  } else if(screen==Screen::ConnectionLogger){
+    if(escape||backspace||typed(k,'b')){screen=Screen::Network;draw();return;}
+    if(k.enter){
+      if(connectionLoggerRunning())connLogStop();
+      else connLogStart();
+      connLoggerGuardActive=connectionLoggerRunning();
+      if(screen==Screen::ConnectionLogger)draw();
+      return;
+    }
+    if(typed(k,'r')){draw();return;}
+    return;
   } else if(screen==Screen::HttpFiles){
     if(escape||backspace||typed(k,'b')){stopHttpFiles();screen=Screen::Network;draw();return;}
     if(typed(k,'q')||k.enter){
@@ -2472,28 +3449,84 @@ static void handleKeys(const Keys& k) {
     // The connection attempt is asynchronous; G0 is handled centrally.
     return;
   } else if(screen==Screen::Wifi || screen==Screen::Bluetooth) {
-    if (escape||backspace||typed(k,'b')) {goHome();return;}
+    if (escape||backspace||typed(k,'b')) {
+      if(screen==Screen::Bluetooth){screen=Screen::BluetoothMenu;draw();}
+      else goHome();
+      return;
+    }
+    if (screen==Screen::Wifi && typed(k,'a')) {wifiAnalyzerOpen();return;}
     if (screen==Screen::Wifi && typed(k,'p')) {saveWifiConfig();return;}
     if (screen==Screen::Wifi && typed(k,'l')) {loadWifiConfig();return;}
     if (screen==Screen::Wifi && typed(k,'d')) {
+      WiFi.setAutoReconnect(false);
       WiFi.disconnect(false,false);
+      wifiAutoAttemptActive=false;
+      wifiAutoNextAt=millis()+WIFI_AUTO_RETRY_MS;
       wifiPassword="";
       scanStatus="Disconnected";
       draw();return;
     }
     if (typed(k,'r')) {if(screen==Screen::Wifi) scanWifi(); else scanBluetooth();return;}
+    if (screen==Screen::Bluetooth && k.enter &&
+        scanSelection<bleExploreAdvertisements.size()) {
+      bleExploreSelected=scanSelection;bleExploreDetailScroll=0;bleExploreNotice="";
+      screen=Screen::BleDetails;draw();return;
+    }
+    // E explicitly edits the password when a saved credential has changed.
+    // The normal Enter action below uses saved credentials automatically.
+    if (screen==Screen::Wifi && typed(k,'e') && scanSelection<scanEntries.size()) {
+      const auto& network=scanEntries[scanSelection];
+      if(network.label=="<hidden>"){scanStatus="Hidden SSID unsupported";draw();return;}
+      if(!network.secured){scanStatus="Open network - no password";draw();return;}
+      wifiTarget=network.label;
+      wifiPassword="";
+      screen=Screen::WifiPassword;draw();return;
+    }
     if (screen==Screen::Wifi && k.enter && scanSelection<scanEntries.size()) {
       const auto& network=scanEntries[scanSelection];
       if (network.label=="<hidden>") {scanStatus="Hidden SSID unsupported";draw();return;}
       wifiTarget=network.label;
       wifiPassword="";
-      if (network.secured) {screen=Screen::WifiPassword;draw();return;}
+      // Selecting a previously saved network connects directly, without
+      // another password prompt. Unsaved secured networks still prompt.
+      if (network.secured) {
+        if(savedWifiPasswordFor(wifiTarget,wifiPassword)){
+          beginWifiConnection();return;
+        }
+        screen=Screen::WifiPassword;draw();return;
+      }
       beginWifiConnection();return;
     }
     if (up && scanSelection>0) --scanSelection;
     if (down && scanSelection+1<scanEntries.size()) ++scanSelection;
     if (scanSelection<scanScroll) scanScroll=scanSelection;
     if (scanSelection>=scanScroll+6) scanScroll=scanSelection-5;
+  } else if(screen==Screen::WifiAnalyzer){
+    if(escape||backspace||typed(k,'b')){wifiAnalyzerLeave();screen=Screen::Wifi;draw();return;}
+    if(typed(k,'r')){wifiAnalyzerScan();return;}
+    if(typed(k,'c')){screen=Screen::WifiChannels;draw();return;}
+    if(up && wifiAnalyzerSelected>0)--wifiAnalyzerSelected;
+    if(down && wifiAnalyzerSelected+1<wifiAnalyzerAps.size())++wifiAnalyzerSelected;
+    if(wifiAnalyzerSelected<wifiAnalyzerScroll)wifiAnalyzerScroll=wifiAnalyzerSelected;
+    if(wifiAnalyzerSelected>=wifiAnalyzerScroll+6)wifiAnalyzerScroll=wifiAnalyzerSelected-5;
+    if(k.enter && wifiAnalyzerSelected<wifiAnalyzerAps.size()){
+      screen=Screen::WifiAp;draw();return;
+    }
+    redrawNavigation();return;
+  } else if(screen==Screen::WifiAp){
+    if(escape||backspace||typed(k,'b')){screen=Screen::WifiAnalyzer;draw();return;}
+    if(typed(k,'s') && wifiAnalyzerSelected<wifiAnalyzerAps.size()){
+      wifiAnalyzerStartSignal();return;
+    }
+    if(typed(k,'r')){wifiAnalyzerScan();return;}
+    return;
+  } else if(screen==Screen::WifiChannels){
+    if(escape||backspace||typed(k,'b')){screen=Screen::WifiAnalyzer;draw();return;}
+    if(typed(k,'r')){wifiAnalyzerScan();return;}
+    return;
+  } else if(screen==Screen::WifiSignal){
+    if(escape||backspace||typed(k,'b')){wifiAnalyzerStopSignal();screen=Screen::WifiAp;draw();return;}
+    return;
   } else if(screen==Screen::Usb) {
     if (typed(k,'r')) {drawUsb();return;}
     return;
@@ -2578,10 +3611,31 @@ static void handleKeys(const Keys& k) {
       if(diskIndex==0) {
         if(!sdReady) showMessage("No mounted SD card.",Screen::Disk);
         else showMessage("Capacity: "+String((uint32_t)(SD.cardSize()/1048576))+" MiB\nUsed: "+String((uint32_t)(SD.usedBytes()/1048576))+" MiB",Screen::Disk);
-      } else showMessage("Formatting NOT enabled.\nThis needs a tested FAT32\nformatter with safeguards.",Screen::Disk);
+      } else {
+        if(!sdReady)showMessage("No mounted SD card.",Screen::Disk);
+        else {screen=Screen::FormatWarn;draw();}
+      }
       return;
     }
     if(escape||backspace) {screen=Screen::Files;draw();return;}
+  } else if(screen==Screen::FormatWarn) {
+    if(typed(k,'y')){sdFormatText="";screen=Screen::FormatConfirm;draw();return;}
+    if(typed(k,'n')||typed(k,'b')||escape||backspace){screen=Screen::Disk;draw();return;}
+    return;
+  } else if(screen==Screen::FormatConfirm) {
+    if(escape || (k.fn&&typed(k,'b'))){sdFormatText="";screen=Screen::Disk;draw();return;}
+    if(k.enter){
+      if(sdFormatText=="FORMAT")formatSdCard();
+      else showMessage("Type FORMAT exactly\nto confirm SD erasure.",Screen::FormatConfirm);
+      return;
+    }
+    if(k.del){if(sdFormatText.length())sdFormatText.remove(sdFormatText.length()-1);}
+    else if(!k.fn)for(char c:k.word){
+      if(sdFormatText.length()>=6)break;
+      if(c>='a'&&c<='z')c=(char)(c-'a'+'A');
+      if(c>='A'&&c<='Z')sdFormatText+=c;
+    }
+    draw();return;
   } else if(screen==Screen::Input) {
     if(escape) {action=Action::None;screen=Screen::Files;draw();return;}
     if(k.enter) {completeInput();return;}
@@ -2604,7 +3658,10 @@ static void handleKeys(const Keys& k) {
   // transitions keep their normal full render for correctness.
   const bool navigation=(up||down||left||right) && (
      screen==Screen::Home || screen==Screen::Files ||
-     screen==Screen::Wifi || screen==Screen::Bluetooth ||
+     screen==Screen::Wifi || screen==Screen::WifiAnalyzer ||
+     screen==Screen::Bluetooth ||
+     screen==Screen::BluetoothMenu || screen==Screen::BleDetails ||
+     screen==Screen::BleServices || screen==Screen::BleChars ||
      screen==Screen::Network || screen==Screen::NetResult ||
      screen==Screen::Infrared || screen==Screen::IrRemote ||
      screen==Screen::Disk);
@@ -2629,7 +3686,7 @@ void setup() {
   Preferences nvsProbe;nvsReady=nvsProbe.begin("m5knife",false);if(nvsReady)nvsProbe.end();
   if(!configLoadNvs(activeConfig)){
     if(!sdReady||!configImportSd()){
-      configApply("[SETTINGS]\nAUTO_WIFI=1\nNTP=1\nBRIGHTNESS=128\nSLEEP_MIN=0\nTZ_HOURS=0\n[WIFI]\n[REMOTE]\n[HTTPD]\nUSERNAME=m5knife\nPASSWORD=1234\n");
+      configApply("[SETTINGS]\nAUTO_WIFI=1\nNTP=1\nBRIGHTNESS=128\nSLEEP_MIN=0\nTZ_HOURS=0\n[WIFI]\n[REMOTE]\n[HTTPD]\n");
     }
   }
   readSettings();hardenCredentials();irLoadLibrary();applySettings();autoConnectWifi();
@@ -2666,22 +3723,57 @@ void setup() {
 }
 void loop() {
   M5Cardputer.update();
+  const uint32_t batteryNow=millis();
+  if((int32_t)(batteryNow-batteryNextSample)>=0){
+    batteryNextSample=batteryNow+BATTERY_SAMPLE_MS;
+    const int pct=(int)M5.Power.getBatteryLevel();
+    const int millivolts=(int)M5.Power.getBatteryVoltage();
+    // Zero/invalid voltage indicates unavailable battery telemetry, not 0%.
+    if(pct>=0 && pct<=100 && millivolts>=2000 && millivolts<=5000){
+      const bool previouslyLow=batteryIsLow();
+      batteryReportedPercent=pct;
+      if(pct>=BATTERY_REARM_THRESHOLD)batteryAlertLatched=false;
+      if(pct<=BATTERY_LOW_THRESHOLD && !batteryAlertLatched){
+        batteryAlertLatched=true;
+        batteryAlertUntil=batteryNow+BATTERY_POPUP_MS;
+        // Wake a sleeping screen long enough for the warning to be visible.
+        lastInteraction=batteryNow;
+        M5Cardputer.Display.setBrightness(brightness);
+        // Non-modal notice: no Screen change, input capture or forced shutdown.
+        draw();
+      }else if(previouslyLow!=batteryIsLow()){
+        // Update the persistent low-battery footer when the threshold changes.
+        draw();
+      }
+    }
+  }
+  if(batteryAlertUntil && !batteryPopupActive()){
+    batteryAlertUntil=0;
+    draw();  // Remove the timed notice, leave LOW n% in the footer.
+  }
+  bleExplorerTick(); // GATT worker completes without blocking G0 or the UI
+  wifiAnalyzerTick(); // asynchronous scan / graph, no blocking scan calls
+  wifiAutomaticTick(); // Non-blocking saved-network attempts with timeouts.
   startNtp();
+  connLogTick(); // Background connectivity samples; SD writes remain on main task.
   if(httpRunning){
     const wifi_mode_t mode=WiFi.getMode();
     const bool connectionLost=httpHotspotActive?
       (mode!=WIFI_AP && mode!=WIFI_AP_STA):
       WiFi.status()!=WL_CONNECTED;
     if(connectionLost){stopHttpFiles();showMessage("HTTP server stopped: WiFi lost",Screen::Home);}
-    else httpFiles.handleClient();
+    else httpFiles->handleClient();
   }
   if(sleepMinutes>0 && (uint32_t)(millis()-lastInteraction)>(uint32_t)sleepMinutes*60000UL)
     M5Cardputer.Display.setBrightness(0);
   // G0 is globally handled BEFORE all tool-specific keyboard processing.
+  // Refresh USB host status only when enumeration changes, not every frame.
+  if(screen==Screen::Usb && usbActive && tud_mounted()!=usbLastHostMounted)
+    drawUsb();
   if(M5Cardputer.BtnA.wasPressed()) {
     keyClick();
     if (usbActive) {
-      if ((!usbConnected || usbEjected || usbStopNotice) && !usbWriting) {
+      if ((!tud_mounted() || usbEjected || usbStopNotice) && !usbWriting) {
         if(stopUsb())goHome();
         else drawUsb();
       }else drawUsb();
@@ -2696,7 +3788,11 @@ void loop() {
   }
   if(M5Cardputer.BtnA.wasReleased()) waitingKeyRelease=false;
   if(waitingKeyRelease) {delay(5);return;}
-  if(M5Cardputer.Keyboard.isChange() && M5Cardputer.Keyboard.isPressed()) {
+  if(screen==Screen::BluetoothKeyboard){
+    // Poll the full held-key state every loop, not isChange(): M5Cardputer
+    // 1.1.1's isChange() checks only the NUMBER of held keys.
+    bluetoothKeyboardTick();
+  }else if(M5Cardputer.Keyboard.isChange() && M5Cardputer.Keyboard.isPressed()){
     lastInteraction=millis();applySettings();
     handleKeys(M5Cardputer.Keyboard.keysState());
   }
@@ -2736,7 +3832,8 @@ void loop() {
           stopHttpFiles();
           showMessage("SD removed: HTTP server stopped",Screen::Home);
         }else if(screen==Screen::Home || screen==Screen::Files ||
-                 screen==Screen::Disk || screen==Screen::Status){
+                 screen==Screen::Disk || screen==Screen::Status ||
+                 screen==Screen::ConnectionLogger){
           draw(); // Refresh the SD indicator and any visible file list.
         }
       }
